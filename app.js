@@ -8,7 +8,7 @@ const PROFILE_DATA_PREFIX = `${STORAGE_KEY}:profil:`;
 const BACKEND_CONFIG_KEY = "financa-google-backend-v1";
 const BACKUP_STORAGE_PREFIX = "financa-varnostne-kopije-v1:";
 const DEFAULT_CLOUD_ENDPOINT = "";
-const APP_VERSION = "123";
+const APP_VERSION = "124";
 const DATA_SCHEMA_VERSION = 3;
 
 const now = new Date();
@@ -379,6 +379,9 @@ const metricIcons = {
 const profileSystem = await initializeProfileSystem();
 let profiles = profileSystem.profiles;
 let currentProfile = profileSystem.currentProfile;
+// The import preview runs the import on a copy of the data (see importBalancePreview).
+let importDryRun = false;
+let importPreviewCache = { key: "", report: null };
 let state = currentProfile ? loadState() : emptyState({ setupCompleted: false });
 if (currentProfile) applyThemeAttribute();
 let backendConfig = loadBackendConfig();
@@ -985,7 +988,7 @@ function backupHistory() {
 }
 
 function createBackup(reason = "ročno", sourceState = state) {
-  if (!currentProfile || !sourceState) return null;
+  if (!currentProfile || !sourceState || importDryRun) return null;
   const existing = backupHistory();
   const newest = existing[0];
   if (newest && newest.sourceUpdatedAt === (sourceState.meta?.updatedAt || "") && Number(newest.data?.meta?.revision) === Number(sourceState.meta?.revision)) {
@@ -1652,7 +1655,7 @@ function triggerMiniHeartBurst(x, y) {
 }
 
 function save({ touch = true } = {}) {
-  if (!currentProfile) return;
+  if (!currentProfile || importDryRun) return;
   state.meta = {
     schemaVersion: DATA_SCHEMA_VERSION,
     appVersion: APP_VERSION,
@@ -3580,6 +3583,8 @@ function numericField(key) {
 let portaledRowMenu = null;
 
 function render() {
+  if (importDryRun) return;
+  ensureClosureBaselines();
   if (portaledRowMenu) {
     portaledRowMenu.remove();
     portaledRowMenu = null;
@@ -4657,6 +4662,17 @@ function lastDayOfMonth(month, year) {
 
 const MONTH_END_WARNING = 20;
 
+// "1.234,56", "1234.56" or "1234,56" → 1234.56; empty or cancelled → null.
+function promptEuroAmount(question, current) {
+  const answer = prompt(question, current === undefined || current === null ? "" : String(current).replace(".", ","));
+  if (answer === null || !String(answer).trim()) return null;
+  if (!/^-?[\d.,\s€]+$/.test(String(answer).trim())) {
+    alert("Vpiši znesek, npr. 1.234,56.");
+    return null;
+  }
+  return parseAmount(answer);
+}
+
 function parseInputAmount(value) {
   const text = String(value ?? "").trim().replace(/\s/g, "").replace(",", ".");
   if (!text) return null;
@@ -5557,7 +5573,7 @@ function monthlyView() {
     <div class="month-close-bar ${closure ? "closed" : ""}">
       <div><strong>${closure ? "Mesec je zaključen" : "Mesec še ni zaključen"}</strong><span>${closure ? `Zaključeno ${formatSyncTime(closure.closedAt)}. Analitične številke so zaklenjene.${closure.recalculatedAt ? ` Popravljeno ${formatSyncTime(closure.recalculatedAt)}.` : ""}` : "Zaključek shrani neto vrednost, komentar in budgete ter pripravi naslednji mesec."}</span></div>
       ${closure
-        ? `<span class="sync-badge success">Zaklenjeno</span>${currentProfile.role === "admin" ? `<button class="button secondary" type="button" data-action="rebuild-month-closure">Osveži zaključek</button>` : ""}`
+        ? `<span class="sync-badge success">Zaklenjeno</span>${currentProfile.role === "admin" ? `<button class="button secondary" type="button" data-action="rebuild-month-closure">Osveži zaključek</button><button class="button secondary" type="button" data-action="set-closure-net-worth">Popravi neto vrednost</button>` : ""}`
         : isFutureMonth(filters.month, filters.year)
           ? `<span class="sync-badge">Mesec se še ni začel</span>`
           : `<button class="button" type="button" data-action="close-month">Zaključi mesec</button>`}
@@ -5667,6 +5683,7 @@ function closeMonth(values) {
     note: `Zaključek meseca ${monthLabel(month, year)}`,
   };
   replaceOrInsertRecord("snapshots", snapshot);
+  setClosureBaseline(month, year, reconstructed);
   const existingNote = state.monthlyNotes.find((item) => Number(item.month) === month && Number(item.year) === year);
   const note = {
     ...(existingNote || {}),
@@ -5735,22 +5752,58 @@ function liveBudgetRowsForMonth(month, year) {
   });
 }
 
+// The month's net worth as it was confirmed, moved only by what the correction changed in the
+// reconstruction (baseline = the reconstruction the stored values belong to). History before a
+// setup that set balances directly cannot be reconstructed, so it is never used as a whole.
+function correctedClosureValues(existing, snapshot, reconstructed) {
+  const base = closureBaselines.get(`${existing.year}-${existing.month}`);
+  if (!base || !snapshot) return { assets: reconstructed.assets, liabilities: reconstructed.liabilities };
+  return {
+    assets: roundCents(Number(snapshot.assets || 0) + reconstructed.assets - Number(base.assets || 0)),
+    liabilities: roundCents(Number(snapshot.liabilities || 0) + reconstructed.liabilities - Number(base.liabilities || 0)),
+  };
+}
+
+// Baseline of each closed month: the reconstruction as the app last showed the data, i.e. before the
+// action that is now correcting it. Taken on every render when the data changed.
+const closureBaselines = new Map();
+let closureBaselineKey = "";
+
+function ensureClosureBaselines({ force = false } = {}) {
+  const key = JSON.stringify([currentProfile?.id, state.meta?.updatedAt, state.meta?.revision, (state.monthClosures || []).length,
+    (state.transactions || []).length, (state.expenses || []).length, (state.incomes || []).length,
+    (state.liabilities || []).map((item) => `${item.amount}|${(item.history || []).length}`).join(",")]);
+  if (!force && key === closureBaselineKey) return;
+  closureBaselineKey = key;
+  closureBaselines.clear();
+  for (const closure of state.monthClosures || []) {
+    const reconstructed = reconstructNetWorthAsOf(closure.month, closure.year);
+    closureBaselines.set(`${closure.year}-${closure.month}`, { assets: reconstructed.assets, liabilities: reconstructed.liabilities });
+  }
+}
+
+function setClosureBaseline(month, year, reconstructed) {
+  closureBaselines.set(`${year}-${month}`, { assets: reconstructed.assets, liabilities: reconstructed.liabilities });
+}
+
 function rebuildMonthClosure(month, year, reason) {
   const existing = monthClosure(month, year);
   if (!existing) return false;
   const data = monthlyData(month, year);
   const analytics = analyticsMonthlyData(month, year, { ignoreClosure: true });
   const reconstructed = reconstructNetWorthAsOf(month, year);
+  const values = correctedClosureValues(existing, snapshotForMonth(month, year), reconstructed);
   const snapshot = {
     id: snapshotForMonth(month, year)?.id || crypto.randomUUID(),
     month,
     year,
-    assets: reconstructed.assets,
-    liabilities: reconstructed.liabilities,
-    netWorth: reconstructed.netWorth,
-    note: `Popravljen zaključek meseca ${monthLabel(month, year)} (rekonstruirano iz knjige transakcij)`,
+    assets: values.assets,
+    liabilities: values.liabilities,
+    netWorth: roundCents(values.assets - values.liabilities),
+    note: `Popravljen zaključek meseca ${monthLabel(month, year)}`,
   };
   replaceOrInsertRecord("snapshots", snapshot);
+  setClosureBaseline(month, year, reconstructed);
   replaceRecordById("monthClosures", existing.id, {
     ...existing,
     recalculatedAt: new Date().toISOString(),
@@ -5766,7 +5819,7 @@ function rebuildMonthClosure(month, year, reason) {
       saved: analytics.saved,
       savingsRate: analytics.savingsRate,
       invested: data.invested,
-      netWorth: reconstructed.netWorth,
+      netWorth: snapshot.netWorth,
       expenseByGroup: groupByCategoryGroup(data.expenses),
       expenseByCategory: groupBy(data.expenses, "category"),
       expenseByKind: groupBy(data.expenses, "kind"),
@@ -5780,8 +5833,29 @@ function rebuildMonthClosure(month, year, reason) {
   return true;
 }
 
+function setClosedMonthNetWorth(month, year, assets, liabilities) {
+  const existing = monthClosure(month, year);
+  if (!existing) return false;
+  const reconstructed = reconstructNetWorthAsOf(month, year);
+  createBackup(`pred ročnim popravkom neto vrednosti ${month}/${year}`, state);
+  const netWorth = roundCents(assets - liabilities);
+  replaceOrInsertRecord("snapshots", {
+    id: snapshotForMonth(month, year)?.id || crypto.randomUUID(),
+    month, year, assets: roundCents(assets), liabilities: roundCents(liabilities), netWorth,
+    note: `Ročno popravljena neto vrednost ${monthLabel(month, year)}`,
+  });
+  setClosureBaseline(month, year, reconstructed);
+  replaceRecordById("monthClosures", existing.id, {
+    ...existing,
+    recalculatedAt: new Date().toISOString(),
+    correctionLog: [...(existing.correctionLog || []), { at: new Date().toISOString(), reason: `Ročno vpisana neto vrednost ${money(netWorth)}` }],
+    analytics: { ...(existing.analytics || {}), netWorth },
+  });
+  return true;
+}
+
 function refreshClosedMonthsAfterCorrection(periods, reason) {
-  if (!periods.length) return;
+  if (!periods.length || importDryRun) return;
   createBackup(`pred popravkom zaključenega meseca`, state);
   periods.forEach((period) => rebuildMonthClosure(period.month, period.year, reason));
   cloudStatus = { state: "local", message: `Popravek je posodobil ${periods.length} zaključenih mesecev. Spremembe čakajo na sinhronizacijo.` };
@@ -6480,7 +6554,12 @@ function statementCheckHtml() {
     <strong>Stanje po izpisku</strong>
     ${balances.map((item) => {
       const account = statementAccount(item.account);
-      return `<div><span>${escapeHtml(item.account)}${account ? "" : " (nov račun)"}</span><b>${money(item.balance)}</b><small>na ${escapeHtml(item.date)}${account ? ` · v aplikaciji zdaj ${money(account.balance)}` : ""}</small></div>`;
+      const after = (importBalancePreview() || []).find((row) => normalizeText(row.account) === normalizeText(account?.name || item.account));
+      const afterText = !after ? ""
+        : Math.abs(after.difference) < 0.01 ? " · po uvozu se ujema"
+        : ` · po uvozu razlika ${signed(after.difference)} (zapiše se kot uskladitev)`;
+      const laterText = after?.later?.length ? `<br>Ne šteje se (po izvozu izpiska): ${escapeHtml(after.later.join(", "))}` : "";
+      return `<div><span>${escapeHtml(item.account)}${account ? "" : " (nov račun)"}</span><b>${money(item.balance)}</b><small>na ${escapeHtml(item.date)}${afterText}${laterText}</small></div>`;
     }).join("")}
     <label class="remember-rule"><input type="checkbox" data-import-reconcile ${importDraft.reconcile === false ? "" : "checked"}> Po uvozu uskladi stanja z izpiskom</label>
   </div>`;
@@ -6617,7 +6696,8 @@ function removeImportDuplicates() {
   importDraft.droppedRows = [
     ...(importDraft.droppedRows || []),
     ...importDraft.transactions.filter((tx) => duplicateIndexes.has(tx.index))
-      .map((tx) => ({ account: tx.account, date: tx.date, startedAt: tx.startedAt || "", key: transactionKey(tx), lookalikeIds: tx.lookalikeIds || [] })),
+      .map((tx) => ({ account: tx.account, date: tx.date, startedAt: tx.startedAt || "", key: transactionKey(tx), lookalikeIds: tx.lookalikeIds || [], storedId: tx.manualTransferId || "",
+        amount: tx.amount, savingsTransfer: Boolean(tx.pocket) && isSavingsProduct(tx.product) })),
   ];
   importDraft.rows = importDraft.rows.filter((_, index) => !duplicateIndexes.has(index));
   importDraft.transactions = [];
@@ -6636,7 +6716,7 @@ function importHistoryTable(history) {
 function categoryRulesTable(rules) {
   if (!rules.length) return `<div class="empty">Ni shranjenih pravil. Ob ročni spremembi kategorije lahko označiš “Zapomni”.</div>`;
   return `<table><thead><tr><th>Ključna beseda</th><th>Kategorija</th><th>Podkategorija</th><th>Velja za</th><th>Ustvarjeno</th><th></th></tr></thead><tbody>
-    ${rules.map((rule) => `<tr><td>${escapeHtml(rule.keyword)}</td><td>${escapeHtml(rule.category)}</td><td>${escapeHtml(rule.subcategory || "")}</td><td>${escapeHtml(rule.appliesTo || "oboje")}</td><td>${escapeHtml(rule.createdAt || "")}</td><td>${rowActionMenu("categoryRules", rule.id)}</td></tr>`).join("")}
+    ${rules.map((rule) => `<tr><td>${escapeHtml(rule.keyword)}${ruleIsIgnored(rule) ? ` <span class="muted">(se ne uporablja: splošna beseda ali kraj)</span>` : ""}</td><td>${escapeHtml(rule.category)}</td><td>${escapeHtml(rule.subcategory || "")}</td><td>${escapeHtml(rule.appliesTo || "oboje")}</td><td>${escapeHtml(rule.createdAt || "")}</td><td>${rowActionMenu("categoryRules", rule.id)}</td></tr>`).join("")}
   </tbody></table>`;
 }
 
@@ -6985,7 +7065,9 @@ function detectRevolutMapping(headers) {
 
 function rebuildImportDraft() {
   if (!importDraft) return;
-  const usedManualTransfers = new Set();
+  // Stored records that rows removed as duplicates stood for are taken (they stay statement rows).
+  const usedManualTransfers = new Set((importDraft.droppedRows || []).map((row) => row.storedId).filter(Boolean));
+  const pairedPocketRows = pairPocketRows();
   importDraft.transactions = importDraft.rows.map((row, index) => {
     const descriptionParts = [readMapped(row, "description"), readMapped(row, "reference")]
       .map((part) => String(part || "").trim())
@@ -7041,9 +7123,9 @@ function rebuildImportDraft() {
       tx.categoryGroup = categoryGroupFor("interni transfer");
       tx.subcategory = "Revolut ↔ varčevanje";
       tx.confidence = "high";
-      tx.pocket = isSavingsProduct(product) || !hasPocketCounterpart(tx, index) ? "create" : "paired";
+      tx.pocket = isSavingsProduct(product) || !pairedPocketRows.has(index) ? "create" : "paired";
       tx.ruleSource = tx.pocket === "paired" ? "par prenosa na varčevanje" : "prenos na varčevanje";
-      if (tx.pocket === "create" && (state.transactions || []).some((item) => item.importKey === transactionKey(tx))) tx.status = "možen dvojnik";
+      if (tx.pocket === "create" && (tx.manualTransferId = storedByImportKey(tx, usedManualTransfers) || storedPocketTransfer(tx, usedManualTransfers))) tx.status = "možen dvojnik";
     } else if (tx.status !== "nepopolno" && (tx.manualTransferId = matchingManualTransfer(tx, usedManualTransfers))) {
       tx.status = "možen dvojnik";
       tx.category = "interni transfer";
@@ -7148,7 +7230,7 @@ function markImportDuplicates(transactions) {
     }
   }
   const fileKeys = new Set(transactions.filter((tx) => !SKIPPED_IMPORT_STATUSES.includes(tx.status)).map((tx) => transactionKey(tx)));
-  const usedRecords = new Set(transactions.map((tx) => tx.manualTransferId).filter(Boolean));
+  const usedRecords = new Set([...transactions.map((tx) => tx.manualTransferId), ...(importDraft?.droppedRows || []).map((row) => row.storedId)].filter(Boolean));
   for (const [tx, match] of storedLookalikes(transactions, fileKeys, usedRecords)) {
     tx.status = "možen dvojnik";
     tx.storedDuplicate = "lookalike";
@@ -7363,16 +7445,79 @@ function importRowAmount(row) {
   return amount - Math.abs(parseAmount(readMapped(row, "fee")));
 }
 
-function hasPocketCounterpart(tx, currentIndex) {
-  const cents = amountCents(tx.amount);
-  return (importDraft.rows || []).some((row, index) => {
-    if (index === currentIndex || !isSavingsProduct(readMapped(row, "product"))) return false;
-    if (!normalizeText(readMapped(row, "type")).includes("transfer")) return false;
+// Current-side savings transfers that have their savings-side row: same amount, opposite sign, within
+// 2 days, each savings row used once, the closest pairs in time first (so a Current row without its
+// savings row never takes another transfer's row). Savings rows removed from the preview as
+// duplicates still count (their transfer is already in the app). Returns the paired row indexes.
+function pairPocketRows() {
+  const minutes = (stamp, date) => {
+    const time = Date.parse(`${stamp ? stamp.replace(" ", "T") : `${date}T12:00`}:00Z`);
+    return Number.isFinite(time) ? time / 60000 : 0;
+  };
+  const rowInfo = (row, index) => {
+    if (!normalizeText(readMapped(row, "type")).includes("transfer")) return null;
+    if (/(revert|declin|fail|cancel)/.test(normalizeText(readMapped(row, "state")))) return null;
     const amount = importRowAmount(row);
-    return Math.sign(amount) !== Math.sign(tx.amount)
-      && amountCents(amount) === cents
-      && daysBetweenDates(normalizeDate(readMapped(row, "date")), tx.date) <= 2;
+    const date = normalizeDate(readMapped(row, "date"));
+    if (!date || !Number.isFinite(amount) || amount === 0) return null;
+    return { index, amount, date, at: minutes(importRowStamp(row), date), savings: isSavingsProduct(readMapped(row, "product")) };
+  };
+  const rows = (importDraft.rows || []).map(rowInfo).filter(Boolean);
+  const currents = rows.filter((row) => {
+    if (row.savings || importDraft.transactions?.[row.index]?.manualChanged) return false;
+    const source = importDraft.rows[row.index];
+    const text = normalizeText(`${readMapped(source, "description") || ""} ${readMapped(source, "reference") || ""}`);
+    return /(savings|vault|pocket|varcevanj)/.test(text);
   });
+  const savingsRows = [
+    ...rows.filter((row) => row.savings).map((row) => ({ id: `r${row.index}`, ...row })),
+    ...(importDraft.droppedRows || []).map((row, index) => (row.savingsTransfer
+      ? { id: `d${index}`, amount: row.amount, date: row.date, at: minutes(row.startedAt, row.date) } : null)).filter(Boolean),
+  ];
+  const pairs = [];
+  for (const current of currents) {
+    for (const saving of savingsRows) {
+      if (Math.sign(saving.amount) === Math.sign(current.amount) || amountCents(saving.amount) !== amountCents(current.amount)) continue;
+      if (daysBetweenDates(saving.date, current.date) > 2) continue;
+      pairs.push({ current: current.index, saving: saving.id, gap: Math.abs(saving.at - current.at) });
+    }
+  }
+  pairs.sort((a, b) => a.gap - b.gap || a.current - b.current);
+  const paired = new Set();
+  const usedSavings = new Set();
+  for (const pair of pairs) {
+    if (paired.has(pair.current) || usedSavings.has(pair.saving)) continue;
+    paired.add(pair.current);
+    usedSavings.add(pair.saving);
+  }
+  return paired;
+}
+
+// A stored record with this row's import key, used once (two same-day transfers share a key).
+function storedByImportKey(tx, used) {
+  const key = transactionKey(tx);
+  const match = (state.transactions || []).find((item) => item.importKey === key && !used.has(item.id));
+  if (!match) return "";
+  used.add(match.id);
+  return match.id;
+}
+
+// A stored transfer between Revolut and its savings account on the same day: this row is one of its
+// sides (e.g. the other side was removed from the preview as a duplicate).
+
+function storedPocketTransfer(tx, used) {
+  const cents = amountCents(tx.amount);
+  const savings = normalizeText(revolutSavingsAccount()?.name || REVOLUT_SAVINGS_NAME);
+  const match = (state.transactions || []).find((item) =>
+    item.transferManaged
+    && !used.has(item.id)
+    && item.date === tx.date
+    && amountCents(item.amount || item.balanceImpact) === cents
+    && String(item.account || "").split(/→|->/).map((name) => normalizeText(name.trim())).includes(savings)
+    && transferAccountDirectionMatches(tx, item));
+  if (!match) return "";
+  used.add(match.id);
+  return match.id;
 }
 
 // "Revolut varčevanje" must never fall back to the main Revolut account through name matching.
@@ -7587,7 +7732,7 @@ function findUserCategoryRule(text, amount) {
   const direction = amount < 0 ? "stroški" : "prihodki";
   return (state.categoryRules || []).find((rule) => {
     const applies = !rule.appliesTo || rule.appliesTo === "oboje" || rule.appliesTo === direction;
-    return applies && rule.keyword && text.includes(normalizeText(rule.keyword));
+    return applies && rule.keyword && !ruleIsIgnored(rule) && textHasWord(text, rule.keyword);
   });
 }
 
@@ -8083,9 +8228,33 @@ function reconcileWithStatement(balances, sourceLabel, importId) {
   return { adjustments, report };
 }
 
+// The preview runs the import on a copy of the data and keeps only the statement check.
+
+function importBalancePreview() {
+  if (!importDraft || importDraft.reconcile === false) return null;
+  const key = JSON.stringify([currentProfile?.id, state.meta?.updatedAt, state.meta?.revision, (state.transactions || []).length, importDraft]);
+  if (importPreviewCache.key === key) return importPreviewCache.report;
+  const saved = { state, importDraft, cloudStatus };
+  let report = null;
+  try {
+    state = structuredClone(saved.state);
+    importDraft = structuredClone(saved.importDraft);
+    importDryRun = true;
+    confirmImportDraft();
+    report = state.importHistory?.[0]?.reconciliation || null;
+  } catch {
+    report = null;
+  } finally {
+    importDryRun = false;
+    ({ state, importDraft, cloudStatus } = saved);
+  }
+  importPreviewCache = { key, report };
+  return report;
+}
+
 function confirmImportDraft() {
   if (!importDraft) return;
-  rebuildImportDraft();
+  if (!importDryRun) rebuildImportDraft();
   const sourceLabel = importDraft.sourceLabel || "Uvoz transakcij";
   const importId = crypto.randomUUID();
   const transactionRows = [];
@@ -8266,6 +8435,7 @@ function confirmImportDraft() {
     `Uvoz ${importDraft.fileName}`
   );
   importDraft = null;
+  if (importDryRun) return;
   save();
   render();
   const messages = [];
@@ -8332,10 +8502,29 @@ function rememberRuleFromTransaction(id) {
   render();
 }
 
+// Words that say nothing about the shop: a rule on them would catch unrelated payments
+// ("LJUBLJANA" → every shop in Ljubljana, "TRANSFER" → money from people).
+const RULE_IGNORED_WORDS = new Set([
+  "card", "payment", "pos", "revolut", "transaction", "trgovina", "placilo", "nakup", "transfer", "from",
+  "ljubljana", "maribor", "celje", "koper", "kranj", "slovenija", "slovenia", "dublin", "ireland",
+]);
+
 function suggestRuleKeyword(description) {
   const words = normalizeText(description).split(/[^a-z0-9čšžćđ]+/i).filter(Boolean);
-  const ignored = new Set(["card", "payment", "pos", "revolut", "transaction", "trgovina", "placilo", "plačilo"]);
-  return (words.find((word) => word.length >= 4 && !ignored.has(word)) || words[0] || "").toUpperCase();
+  return (words.find((word) => word.length >= 4 && !RULE_IGNORED_WORDS.has(word)) || words.find((word) => !RULE_IGNORED_WORDS.has(word)) || "").toUpperCase();
+}
+
+function textHasWord(normalizedText, keyword) {
+  const word = normalizeText(keyword).trim();
+  if (!word) return false;
+  const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const before = /^[a-z0-9čšžćđ]/.test(word) ? "(^|[^a-z0-9čšžćđ])" : "";
+  const after = /[a-zčšžćđ]$/.test(word) ? "(?![a-zčšžćđ])" : /[0-9]$/.test(word) ? "(?![0-9])" : "";
+  return new RegExp(`${before}${escaped}${after}`).test(normalizedText);
+}
+
+function ruleIsIgnored(rule) {
+  return RULE_IGNORED_WORDS.has(normalizeText(rule.keyword || "").trim());
 }
 
 function undoLastImport() {
@@ -9450,10 +9639,23 @@ function bind() {
   }));
   document.querySelectorAll("[data-action='close']").forEach((btn) => btn.addEventListener("click", closeModal));
   document.querySelectorAll("[data-action='close-month']").forEach((btn) => btn.addEventListener("click", openMonthCloseModal));
+  document.querySelectorAll("[data-action='set-closure-net-worth']").forEach((btn) => btn.addEventListener("click", () => {
+    const month = Number(filters.month);
+    const year = Number(filters.year);
+    const current = snapshotForMonth(month, year);
+    const assets = promptEuroAmount(`Premoženje na koncu meseca ${monthLabel(month, year)} (€):`, current?.assets);
+    if (assets === null) return;
+    const liabilities = promptEuroAmount(`Obveznosti na koncu meseca ${monthLabel(month, year)} (€):`, current?.liabilities);
+    if (liabilities === null) return;
+    if (!confirm(`Neto vrednost za ${monthLabel(month, year)}: ${money(assets - liabilities)}. Shranim?`)) return;
+    setClosedMonthNetWorth(month, year, assets, liabilities);
+    save();
+    render();
+  }));
   document.querySelectorAll("[data-action='rebuild-month-closure']").forEach((btn) => btn.addEventListener("click", () => {
     const month = Number(filters.month);
     const year = Number(filters.year);
-    if (!confirm(`Ponovno izračunam zaključek za ${monthLabel(month, year)} iz trenutnih podatkov? Pred tem bo ustvarjena varnostna kopija.`)) return;
+    if (!confirm(`Ponovno izračunam analitiko zaključka za ${monthLabel(month, year)} iz trenutnih podatkov? Popravki vnosov v tem mesecu se v neto vrednost že prištejejo sami; če je neto vrednost napačna, uporabi "Popravi neto vrednost". Pred tem bo ustvarjena varnostna kopija.`)) return;
     refreshClosedMonthsAfterCorrection([{ month, year, key: `${year}-${pad(month)}` }], `Ročni popravek zaključka za ${monthLabel(month, year)}`);
     save();
     render();
