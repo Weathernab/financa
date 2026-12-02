@@ -8,7 +8,7 @@ const PROFILE_DATA_PREFIX = `${STORAGE_KEY}:profil:`;
 const BACKEND_CONFIG_KEY = "financa-google-backend-v1";
 const BACKUP_STORAGE_PREFIX = "financa-varnostne-kopije-v1:";
 const DEFAULT_CLOUD_ENDPOINT = "";
-const APP_VERSION = "121";
+const APP_VERSION = "122";
 const DATA_SCHEMA_VERSION = 3;
 
 const now = new Date();
@@ -875,7 +875,8 @@ function dedupeFinancialItems(items, keyFn) {
   const known = new Map();
   const unknown = [];
   for (const item of items) {
-    const key = keyFn(item);
+    const canonical = keyFn(item);
+    const key = canonical ? `${canonical}|${normalizeText(item.name)}` : "";
     if (!key) {
       unknown.push(item);
       continue;
@@ -2814,10 +2815,13 @@ function upsert(collection, values) {
   if (collection === "liabilities" || collection === "investments") {
     clean.history = nextHistoryEntries(collection, original, clean);
   }
+  if (collection === "accounts" && original?.name && clean.name && original.name !== clean.name) {
+    renameAccountReferences(original.name, clean.name);
+  }
   if (clean.id) {
     replaceRecordById(collection, clean.id, { ...(original || {}), ...clean });
   } else {
-    state[collection] = [{ id: crypto.randomUUID(), ...clean }, ...state[collection]];
+    state[collection] = [{ ...clean, id: crypto.randomUUID() }, ...state[collection]];
   }
   save();
   closeModal();
@@ -2930,6 +2934,19 @@ function isPrimaryPaymentAccount(account) {
 function isPrimaryPaymentAccountReference(reference) {
   const account = findExpenseAccount(reference);
   return Boolean(account && isPrimaryPaymentAccount(account));
+}
+
+// Entries name their account; a renamed account takes its entries along.
+function renameAccountReferences(oldName, newName) {
+  const old = normalizeText(oldName);
+  const rename = (item, keys) => {
+    const changed = keys.filter((key) => normalizeText(item[key]) === old);
+    return changed.length ? { ...item, ...Object.fromEntries(changed.map((key) => [key, newName])) } : item;
+  };
+  state.expenses = (state.expenses || []).map((item) => rename(item, ["account"]));
+  state.incomes = (state.incomes || []).map((item) => rename(item, ["account", "source"]));
+  state.transactions = (state.transactions || []).map((item) => rename(item, ["account"]));
+  state.recurringTransactions = (state.recurringTransactions || []).map((item) => rename(item, ["account"]));
 }
 
 function findExpenseAccount(reference) {
@@ -3133,8 +3150,8 @@ function repairMissingIncomeBalances() {
   return { fixed, totalAmount, unmatched, refreshedMonths: periods.length };
 }
 
-function applyIncomeBalance(income) {
-  const account = findExpenseAccount(income.account);
+function applyIncomeBalance(income, previousAccountId = "") {
+  const account = findExpenseAccount(income.account) || (state.accounts || []).find((item) => previousAccountId && item.id === previousAccountId) || null;
   const impact = Math.abs(Number(income.amount || 0));
   if (!account || impact <= 0) {
     return { ...income, balanceAccountId: "", balanceImpact: 0 };
@@ -3296,7 +3313,7 @@ function upsertIncome(clean, syncTransaction = false, options = {}) {
     row = linkReimbursement(row);
   }
   replaceOrInsertRecord("incomes", row);
-  row = applyIncomeBalance(row);
+  row = applyIncomeBalance(row, existing && (clean.account === undefined || clean.account === existing.account) ? existing.balanceAccountId : "");
   replaceRecordById("incomes", row.id, row);
   if (syncTransaction) {
     row = syncIncomeTransaction(row);
@@ -3336,6 +3353,10 @@ function deleteExpenseRecord(id, removeTransaction = false) {
   restoreExpenseBalance(expense);
   restoreLiabilityReduction(expense);
   removeRecordById("expenses", id);
+  // Paybacks of this bill wait for a bill again; their money stays where it is.
+  state.incomes = (state.incomes || []).map((income) => (income.reimbursedExpenseId === id
+    ? { ...income, reimbursedExpenseId: "", reimbursementCategory: income.reimbursementCategory || expense.category || "drugo" }
+    : income));
   if (removeTransaction) {
     const linked = (state.transactions || []).find((item) =>
       item.id === expense.linkedTransactionId || item.linkedExpenseId === id
@@ -3425,7 +3446,26 @@ function upsertTransaction(clean) {
     source: existing?.source || "ročno",
   };
   Object.assign(tx, withCategoryGroup(tx, { force: true }));
-  tx.status = tx.category === "za pregled" || tx.type === "za pregled" ? "za pregled" : tx.type === "interni transfer" ? "interni transfer" : "pripravljeno";
+  // The Tip field decides the direction: an expense is money out, an income money in.
+  if (tx.type === "strošek") tx.amount = -Math.abs(tx.amount);
+  if (tx.type === "prihodek") tx.amount = Math.abs(tx.amount);
+  const transferCategory = ["interni transfer", "transfer"].includes(normalizeText(tx.category));
+  const categoryChanged = Boolean(existing) && "category" in clean && clean.category !== existing.category;
+  const keptStatus = ["možen dvojnik", "nepopolno"].includes(clean.status ?? existing?.status) && !categoryChanged;
+  tx.status = tx.category === "za pregled" || tx.type === "za pregled"
+    ? "za pregled"
+    : tx.type === "interni transfer" || transferCategory
+      ? "interni transfer"
+      : keptStatus
+        ? (clean.status ?? existing?.status)
+        : "pripravljeno";
+  if (tx.status === "interni transfer") tx.type = "interni transfer";
+  // A booked expense or income already moved money. A bare transfer row moves none, so turning it into
+  // one would give the money back to the account; a transfer between own accounts is entered as Prenos.
+  if (tx.status === "interni transfer" && (existing?.linkedExpenseId || existing?.linkedIncomeId)) {
+    alert("Ta vnos je že knjižen kot strošek ali prihodek, zato ga ni mogoče spremeniti v interni prenos (stanje računa bi se vrnilo). Če gre za prenos med tvojimi računi, ga izbriši in vnesi kot Prenos z obema računoma.");
+    return existing;
+  }
   if (!existing && !tx.id) tx.id = crypto.randomUUID();
   if (existing) {
     replaceRecordById("transactions", tx.id, tx);
@@ -3437,7 +3477,7 @@ function upsertTransaction(clean) {
 }
 
 function syncTransactionToLedger(tx) {
-  if (tx.status !== "pripravljeno") {
+  if (tx.status !== "pripravljeno" || !Number(tx.amount)) {
     removeLinkedLedger(tx);
     return;
   }
@@ -3453,7 +3493,8 @@ function syncTransactionToLedger(tx) {
       subcategory: tx.subcategory || "",
       account: tx.account || "",
       kind: linkedExpense?.kind || "variabilen",
-      linkedLiabilityId: linkedExpense?.linkedLiabilityId || "",
+      // A debt link remembered while the row was out of the ledger is used once, when the expense is made again.
+      linkedLiabilityId: linkedExpense ? linkedExpense.linkedLiabilityId || "" : tx.linkedLiabilityId || "",
       note: tx.note || "Sinhronizirano iz transakcije",
       currency: tx.currency || "EUR",
       originalAmount: tx.amount,
@@ -3464,6 +3505,7 @@ function syncTransactionToLedger(tx) {
     };
     const savedExpense = upsertExpense(row);
     tx.linkedExpenseId = savedExpense.id;
+    tx.linkedLiabilityId = "";
     if (tx.linkedIncomeId) deleteIncomeRecord(tx.linkedIncomeId);
     tx.linkedIncomeId = "";
   } else if (Number(tx.amount) > 0) {
@@ -3493,6 +3535,8 @@ function syncTransactionToLedger(tx) {
 }
 
 function removeLinkedLedger(tx) {
+  const linkedExpense = tx.linkedExpenseId ? (state.expenses || []).find((item) => item.id === tx.linkedExpenseId) : null;
+  if (linkedExpense?.linkedLiabilityId) tx.linkedLiabilityId = linkedExpense.linkedLiabilityId;
   if (tx.linkedIncomeId) deleteIncomeRecord(tx.linkedIncomeId);
   if (tx.linkedExpenseId) deleteExpenseRecord(tx.linkedExpenseId);
   tx.linkedIncomeId = "";
@@ -3503,7 +3547,10 @@ function removeLinkedLedger(tx) {
 function removeItem(collection, id) {
   if (!confirm("Izbrišem ta vnos?")) return;
   const removed = (state[collection] || []).find((item) => item.id === id);
-  const removedDates = removed ? [removed.date, ...(collection === "incomes" ? reimbursementReportingDates(removed) : [])] : [];
+  const linkedPaybacks = collection === "expenses" ? (state.incomes || []).filter((income) => removed && income.reimbursedExpenseId === removed.id) : [];
+  const removedDates = removed
+    ? [removed.date, ...(collection === "incomes" ? reimbursementReportingDates(removed) : []), ...linkedPaybacks.map((income) => income.date)]
+    : [];
   if (collection === "transactions") {
     const tx = (state.transactions || []).find((item) => item.id === id);
     if (tx?.transferManaged) restoreTransferBalance(tx);
@@ -3781,7 +3828,7 @@ function signed(value) {
 function upcomingHtml() {
   const items = upcomingLiabilities();
   if (!items.length) return `<div class="empty">Ni odprtih obveznosti v naslednjih 30 dneh.</div>`;
-  return `<div class="notice">${items.map((item) => `<div class="notice-item"><strong>${item.name}</strong><br><span>${money(item.amount)} do ${item.dueDate}</span><br><span class="pill">${item.category}</span></div>`).join("")}</div>`;
+  return `<div class="notice">${items.map((item) => `<div class="notice-item"><strong>${escapeHtml(item.name)}</strong><br><span>${money(item.amount)} do ${escapeHtml(item.dueDate || "")}</span><br><span class="pill">${escapeHtml(item.category || "")}</span></div>`).join("")}</div>`;
 }
 
 function filterHtml(collection) {
@@ -3903,7 +3950,7 @@ function recurringTransactionsView() {
   return `<section class="card" style="margin-top:18px"><div class="card-header"><div><h3>Ponavljajoče transakcije</h3><p>Pričakovani mesečni prihodki in stroški.</p></div><button class="button secondary" data-add="recurringTransactions">Dodaj pravilo</button></div><div class="card-body">
     ${missing.length ? `<div class="recurring-alerts">${missing.map((item) => `<div><span><strong>${escapeHtml(item.name)}</strong><small>manjka od ${item.day}. dne · ${money(item.amount)}</small></span><button class="button secondary" type="button" data-create-recurring="${escapeAttr(item.id)}">Potrdi vnos</button></div>`).join("")}</div>` : `<div class="notice-good">Ni zapadlih manjkajočih vnosov.</div>`}
     ${upcoming.length ? `<div class="recurring-upcoming"><strong>Prihajajoči vnosi</strong>${upcoming.map((item) => `<span>${escapeHtml(item.name)} <small>${item.day}. dan · ${money(item.amount)}</small></span>`).join("")}</div>` : ""}
-    <div class="table-wrap" style="margin-top:14px">${table("recurringTransactions", rows, [["Naziv", (r) => r.name], ["Vrsta", (r) => r.kind], ["Znesek", (r) => money(r.amount)], ["Kategorija", (r) => r.category], ["Račun", (r) => r.account], ["Dan", (r) => r.day], ["Status", (r) => r.active]])}</div>
+    <div class="table-wrap" style="margin-top:14px">${table("recurringTransactions", rows, [["Naziv", (r) => escapeHtml(r.name ?? "")], ["Vrsta", (r) => escapeHtml(r.kind ?? "")], ["Znesek", (r) => money(r.amount)], ["Kategorija", (r) => escapeHtml(r.category ?? "")], ["Račun", (r) => escapeHtml(r.account ?? "")], ["Dan", (r) => escapeHtml(r.day ?? "")], ["Status", (r) => escapeHtml(r.active ?? "")]])}</div>
   </div></section>`;
 }
 
@@ -5383,11 +5430,11 @@ function modernTransactionsTable(rows, { review = false, monthHeaders = false } 
 }
 
 function liabilityColumns() {
-  return [["Rok", (r) => r.dueDate], ["Naziv", (r) => r.name], ["Znesek", (r) => money(r.amount)], ["Status", (r) => `<span class="pill">${r.status}</span>`], ["Kategorija", (r) => r.category], ["Opomba", (r) => r.note || ""]];
+  return [["Rok", (r) => escapeHtml(r.dueDate ?? "")], ["Naziv", (r) => escapeHtml(r.name ?? "")], ["Znesek", (r) => money(r.amount)], ["Status", (r) => `<span class="pill">${escapeHtml(r.status ?? "")}</span>`], ["Kategorija", (r) => escapeHtml(r.category ?? "")], ["Opomba", (r) => escapeHtml(r.note || "")]];
 }
 
 function taxColumns() {
-  return [["Datum", (r) => r.date], ["Naziv", (r) => r.name], ["Vrsta", (r) => r.type], ["Znesek", (r) => money(r.amount)], ["Status", (r) => `<span class="pill">${r.status}</span>`], ["Rok", (r) => r.dueDate], ["Opomba", (r) => r.note || ""]];
+  return [["Datum", (r) => escapeHtml(r.date ?? "")], ["Naziv", (r) => escapeHtml(r.name ?? "")], ["Vrsta", (r) => escapeHtml(r.type ?? "")], ["Znesek", (r) => money(r.amount)], ["Status", (r) => `<span class="pill">${escapeHtml(r.status ?? "")}</span>`], ["Rok", (r) => escapeHtml(r.dueDate ?? "")], ["Opomba", (r) => escapeHtml(r.note || "")]];
 }
 
 function accountsView() {
@@ -5397,7 +5444,7 @@ function accountsView() {
     ${metricCard(["Investicije", data.investmentAssets, "ločeno prištete pozicije", "positive"])}
     ${metricCard(["Odprte obveznosti", data.liabilities, "brez dvojnikov", "warning"])}
   </section>
-  <div class="card" style="margin-top:14px"><div class="card-header"><h3>Računi in premoženje</h3></div><div class="card-body table-wrap">${table("accounts", data.countedAccounts, [["Naziv", (r) => r.name], ["Stanje", (r) => `<strong>${money(r.balance)}</strong>`], ["Vrsta", (r) => r.type], ["Opomba", (r) => r.note || ""]])}</div></div>`;
+  <div class="card" style="margin-top:14px"><div class="card-header"><h3>Računi in premoženje</h3></div><div class="card-body table-wrap">${table("accounts", data.countedAccounts, [["Naziv", (r) => escapeHtml(r.name ?? "")], ["Stanje", (r) => `<strong>${money(r.balance)}</strong>`], ["Vrsta", (r) => escapeHtml(r.type ?? "")], ["Opomba", (r) => escapeHtml(r.note || "")]])}</div></div>`;
 }
 
 function investmentsView() {
@@ -5427,7 +5474,7 @@ function investmentsView() {
   </section>
   <section class="card" style="margin-top:14px">
     <div class="card-header"><h3>Posamezne pozicije</h3><span class="pill">ročni vnosi</span></div>
-    <div class="card-body table-wrap">${table("investments", state.investments, [["Datum", (r) => r.date], ["Naziv", (r) => r.name], ["Ticker", (r) => r.ticker], ["Vrsta", (r) => r.type], ["Količina", (r) => r.quantity], ["Trenutna vrednost", (r) => money(r.currentValue)], ["Donos", (r) => Number(r.quantity || 0) && Number(r.averagePrice || 0) ? money(Number(r.currentValue || 0) - Number(r.quantity) * Number(r.averagePrice)) : "-"]])}</div>
+    <div class="card-body table-wrap">${table("investments", state.investments, [["Datum", (r) => escapeHtml(r.date ?? "")], ["Naziv", (r) => escapeHtml(r.name ?? "")], ["Ticker", (r) => escapeHtml(r.ticker ?? "")], ["Vrsta", (r) => escapeHtml(r.type ?? "")], ["Količina", (r) => escapeHtml(r.quantity ?? "")], ["Trenutna vrednost", (r) => money(r.currentValue)], ["Donos", (r) => Number(r.quantity || 0) && Number(r.averagePrice || 0) ? money(Number(r.currentValue || 0) - Number(r.quantity) * Number(r.averagePrice)) : "-"]])}</div>
   </section>`;
 }
 
@@ -5479,7 +5526,7 @@ function netWorthView() {
   </section>
   <section class="grid two-col" style="margin-top:14px">
     <div class="card"><div class="card-header"><h3>Gibanje neto vrednosti</h3></div><div class="card-body">${flatNetWorthWarning(snapshotRows)}${trendChart(snapshotRows.map((s) => [monthLabel(s.month, s.year), s.netWorth]))}</div></div>
-    <div class="card"><div class="card-header"><h3>Mesečni posnetki</h3></div><div class="card-body table-wrap">${table("snapshots", state.snapshots, [["Mesec", (r) => `${r.month}/${r.year}`], ["Sredstva", (r) => money(r.assets)], ["Obveznosti", (r) => money(r.liabilities)], ["Neto vrednost", (r) => money(r.netWorth)], ["Opomba", (r) => r.note || ""]])}</div></div>
+    <div class="card"><div class="card-header"><h3>Mesečni posnetki</h3></div><div class="card-body table-wrap">${table("snapshots", state.snapshots, [["Mesec", (r) => `${r.month}/${r.year}`], ["Sredstva", (r) => money(r.assets)], ["Obveznosti", (r) => money(r.liabilities)], ["Neto vrednost", (r) => money(r.netWorth)], ["Opomba", (r) => escapeHtml(r.note || "")]])}</div></div>
   </section>`;
 }
 
@@ -5491,7 +5538,7 @@ function netWorthItems(items, key) {
 function goalsView() {
   return `<div class="grid three-col">${state.goals.map((goal) => {
     const pct = Math.min(100, Number(goal.currentAmount || 0) / Math.max(1, Number(goal.targetAmount || 0)) * 100);
-    return `<article class="card metric goal-card"><div class="card-inline-head"><span>${goal.priority} prioriteta</span>${rowActionMenu("goals", goal.id)}</div><strong>${goal.name}</strong><small>${money(goal.currentAmount)} od ${money(goal.targetAmount)} do ${goal.dueDate}</small><div class="progress" style="--value:${pct}%"><span></span></div><small>${NUMBER.format(pct)} %</small></article>`;
+    return `<article class="card metric goal-card"><div class="card-inline-head"><span>${escapeHtml(goal.priority || "")} prioriteta</span>${rowActionMenu("goals", goal.id)}</div><strong>${escapeHtml(goal.name)}</strong><small>${money(goal.currentAmount)} od ${money(goal.targetAmount)} do ${escapeHtml(goal.dueDate || "")}</small><div class="progress" style="--value:${pct}%"><span></span></div><small>${NUMBER.format(pct)} %</small></article>`;
   }).join("")}</div>`;
 }
 
@@ -5740,7 +5787,7 @@ function refreshClosedMonthsAfterCorrection(periods, reason) {
 
 function noteHtml(note) {
   if (!note) return `<div class="empty">Za ta mesec še ni komentarja.</div>`;
-  return `<p><strong>Kaj je šlo dobro</strong><br>${note.good || "-"}</p><p><strong>Kaj je šlo slabo</strong><br>${note.bad || "-"}</p><p><strong>Kaj popraviti</strong><br>${note.next || "-"}</p>`;
+  return `<p><strong>Kaj je šlo dobro</strong><br>${escapeHtml(note.good || "-")}</p><p><strong>Kaj je šlo slabo</strong><br>${escapeHtml(note.bad || "-")}</p><p><strong>Kaj popraviti</strong><br>${escapeHtml(note.next || "-")}</p>`;
 }
 
 function analyticsView() {
@@ -8449,7 +8496,7 @@ function bars(entries) {
   const rows = Array.isArray(entries[0]) ? entries : [];
   if (!rows.length) return `<div class="empty">Ni podatkov za prikaz.</div>`;
   const max = Math.max(...rows.map(([, value]) => Number(value || 0)), 1);
-  return `<div class="bars">${rows.filter(([, value]) => Number(value) > 0).sort((a, b) => b[1] - a[1]).map(([label, value]) => `<div class="bar-row"><span>${label}</span><div class="bar" style="--value:${Math.max(2, value / max * 100)}%"><span></span></div><strong>${money(value)}</strong></div>`).join("")}</div>`;
+  return `<div class="bars">${rows.filter(([, value]) => Number(value) > 0).sort((a, b) => b[1] - a[1]).map(([label, value]) => `<div class="bar-row"><span>${escapeHtml(label)}</span><div class="bar" style="--value:${Math.max(2, value / max * 100)}%"><span></span></div><strong>${money(value)}</strong></div>`).join("")}</div>`;
 }
 
 function groupBy(items, key, valueKey = "amount") {
@@ -8569,7 +8616,7 @@ function goalSummary() {
   if (!state.goals.length) return `<div class="empty">Ni ciljev.</div>`;
   return state.goals.map((goal) => {
     const pct = Math.min(100, Number(goal.currentAmount || 0) / Math.max(1, Number(goal.targetAmount || 0)) * 100);
-    return `<div style="margin-bottom:14px"><strong>${goal.name}</strong><div class="progress" style="--value:${pct}%"><span></span></div><small>${NUMBER.format(pct)} %</small></div>`;
+    return `<div style="margin-bottom:14px"><strong>${escapeHtml(goal.name)}</strong><div class="progress" style="--value:${pct}%"><span></span></div><small>${NUMBER.format(pct)} %</small></div>`;
   }).join("");
 }
 
@@ -8891,7 +8938,7 @@ function fieldHtml(name, type, label, value = "", options = []) {
 }
 
 function option(value, selected) {
-  return `<option value="${escapeAttr(value)}" ${value === selected ? "selected" : ""}>${value}</option>`;
+  return `<option value="${escapeAttr(value)}" ${value === selected ? "selected" : ""}>${escapeHtml(value)}</option>`;
 }
 
 function escapeHtml(value) {

@@ -1,4 +1,4 @@
-const CACHE_NAME = "financa-shell-v121";
+const CACHE_NAME = "financa-shell-v122";
 const APP_SHELL = [
   "./",
   "./index.html",
