@@ -8,7 +8,7 @@ const PROFILE_DATA_PREFIX = `${STORAGE_KEY}:profil:`;
 const BACKEND_CONFIG_KEY = "financa-google-backend-v1";
 const BACKUP_STORAGE_PREFIX = "financa-varnostne-kopije-v1:";
 const DEFAULT_CLOUD_ENDPOINT = "";
-const APP_VERSION = "120";
+const APP_VERSION = "121";
 const DATA_SCHEMA_VERSION = 3;
 
 const now = new Date();
@@ -6452,11 +6452,13 @@ function importStats() {
 
 function importDraftActions() {
   const ready = importDraft.transactions.filter((t) => t.status === "pripravljeno").length;
+  const removals = importDraft.transactions.filter((t) => t.removeStored).length;
+  const replacing = importDraft.transactions.filter((t) => t.replacesStored).length;
   const duplicates = importDraft.transactions.filter((t) => t.status === "možen dvojnik").length;
   return `<div class="actions">
     <button class="button secondary" data-action="reparse-import">Osveži predogled</button>
     ${duplicates ? `<button class="button secondary" data-action="remove-import-duplicates">Izbriši ${duplicates} dvojnikov</button>` : ""}
-    <button class="button" data-action="confirm-import" ${ready ? "" : "disabled"}>Uvozi ${ready} transakcij</button>
+    <button class="button" data-action="confirm-import" ${ready || removals ? "" : "disabled"}>Uvozi ${ready} transakcij${removals ? `, odstrani ${removals} preklicanih` : ""}${replacing ? `, zamenja ${replacing} rezervacij` : ""}</button>
   </div>`;
 }
 
@@ -6472,7 +6474,7 @@ function rowsBeforeConfirmedBalance() {
   if (!importDraft) return [];
   const groups = new Map();
   for (const tx of importDraft.transactions || []) {
-    if (["možen dvojnik", "preklicano"].includes(tx.status) || tx.pocket === "paired") continue;
+    if (["možen dvojnik", ...SKIPPED_IMPORT_STATUSES].includes(tx.status) || tx.pocket === "paired") continue;
     const account = findExpenseAccount(tx.account);
     if (!account) continue;
     const through = balanceConfirmedThrough(account);
@@ -6547,6 +6549,16 @@ function removeImportDuplicates() {
   const duplicateIndexes = new Set(importDraft.transactions.filter((tx) => tx.status === "možen dvojnik").map((tx) => tx.index));
   if (!duplicateIndexes.size) return;
   if (!confirm(`Iz predogleda uvoza izbrišem ${duplicateIndexes.size} ponavljajočih se transakcij?`)) return;
+  // Dropped rows still count as statement rows, so the rows left are judged the same way as before.
+  const dropped = { ...(importDraft.droppedKeyCounts || {}) };
+  const droppedStamps = { ...(importDraft.droppedStampCounts || {}) };
+  importDraft.transactions.filter((tx) => tx.storedDuplicate).forEach((tx) => {
+    const key = transactionKey(tx);
+    if (tx.storedDuplicate === "count") dropped[key] = (dropped[key] || 0) + 1;
+    if (tx.storedDuplicate === "stamp") droppedStamps[`${key}|${tx.startedAt}`] = (droppedStamps[`${key}|${tx.startedAt}`] || 0) + 1;
+  });
+  importDraft.droppedKeyCounts = dropped;
+  importDraft.droppedStampCounts = droppedStamps;
   importDraft.rows = importDraft.rows.filter((_, index) => !duplicateIndexes.has(index));
   importDraft.transactions = [];
   rebuildImportDraft();
@@ -6913,7 +6925,6 @@ function detectRevolutMapping(headers) {
 
 function rebuildImportDraft() {
   if (!importDraft) return;
-  const seenImportKeys = new Set();
   importDraft.transactions = importDraft.rows.map((row, index) => {
     const descriptionParts = [readMapped(row, "description"), readMapped(row, "reference")]
       .map((part) => String(part || "").trim())
@@ -6950,11 +6961,18 @@ function rebuildImportDraft() {
     // (also when the category was chosen by hand or by a learned rule).
     const personTransfer = isPersonTransferText(description, type) && tx.category !== "interni transfer";
     if (!tx.date || !Number.isFinite(tx.amount) || tx.amount === 0) tx.status = "nepopolno";
-    if (tx.status !== "nepopolno" && /(revert|declin|fail|cancel)/.test(normalizeText(readMapped(row, "state")))) {
+    const rowState = normalizeText(readMapped(row, "state"));
+    tx.startedAt = importRowStamp(row);
+    tx.importState = rowState.trim();
+    if (tx.status !== "nepopolno" && /(revert|declin|fail|cancel)/.test(rowState)) {
       tx.status = "preklicano";
       tx.ruleSource = "preklicana transakcija";
+    } else if (tx.status !== "nepopolno" && /(pending|v teku|v obdelavi)/.test(rowState)) {
+      // A card hold: the final amount can still change or the hold can be released.
+      tx.status = "v teku";
+      tx.ruleSource = "rezervacija v teku – uvozi se, ko jo Revolut zaključi";
     }
-    if (["nepopolno", "preklicano"].includes(tx.status) || personTransfer || tx.category === "obresti") {
+    if (SKIPPED_IMPORT_STATUSES.includes(tx.status) || personTransfer || tx.category === "obresti") {
       // Classified above; must not be turned into an internal transfer below.
     } else if (!tx.manualChanged && isPocketTransfer(tx)) {
       tx.status = "interni transfer";
@@ -6991,20 +7009,164 @@ function rebuildImportDraft() {
       tx.ruleSource = "prepoznan interni prenos";
     }
     if ((tx.confidence === "low" || tx.category === "za pregled" || tx.subcategory === "za pregled") && tx.status === "pripravljeno") tx.status = "za pregled";
-    if (tx.status !== "nepopolno") {
-      const importKey = transactionKey(tx);
-      if (seenImportKeys.has(importKey)) {
-        tx.status = "možen dvojnik";
-        tx.confidence = "high";
-        tx.ruleSource = "ponovljeno v tej datoteki";
-      } else {
-        seenImportKeys.add(importKey);
-      }
-    }
-    if (isDuplicateTransaction(tx)) tx.status = "možen dvojnik";
     return tx;
   });
+  markImportDuplicates(importDraft.transactions);
   matchImportReimbursements();
+}
+
+// Statuses of statement rows that never become a payment in the app.
+const SKIPPED_IMPORT_STATUSES = ["nepopolno", "preklicano", "v teku"];
+
+// A statement row's start time as "YYYY-MM-DD HH:MM", the same whether the cell says 2026-11-03 08:00:00,
+// 2026-11-03T08:00 or 3.11.2026 8:00, or holds an Excel date number. A card hold, its final payment and
+// its reversal share it. Seconds are left out, so payments in the same minute are counted, not matched
+// one to one. Dates without a time give "".
+function importRowStamp(row) {
+  const value = readMapped(row, "date");
+  const date = normalizeDate(value);
+  if (!date) return "";
+  const raw = String(value ?? "").trim();
+  let seconds;
+  if (/^\d{5}\.\d+$/.test(raw)) {
+    seconds = Math.round((Number(raw) % 1) * 86400);
+  } else {
+    const time = raw.match(/[T\s](\d{1,2}):(\d{2})/);
+    if (!time) return "";
+    seconds = Number(time[1]) * 3600 + Number(time[2]) * 60;
+  }
+  return `${date} ${pad(Math.floor(seconds / 3600) % 24)}:${pad(Math.floor((seconds % 3600) / 60))}`;
+}
+
+// Two identical payments on one day are two payments. A row is already in the app when an imported
+// record has the same key and start time; for records without a start time (older versions, files
+// without times) the app must hold more such records than there are identical rows before this one in
+// the file (rows dropped from the preview as duplicates still count). The very same statement line
+// twice (every column equal) is one. Card holds: a REVERTED row takes out the imported record it
+// released; a completed row replaces a hold with the same start time and another amount, or an older
+// hold without a start time when that day lies fully inside this statement.
+function markImportDuplicates(transactions) {
+  const dropped = importDraft.droppedKeyCounts || {};
+  const occurrences = new Map();
+  const sameLine = new Set();
+  const fileStamps = new Map(Object.entries(importDraft.droppedStampCounts || {}));
+  const fileStampCount = (id) => fileStamps.get(id) || 0;
+  const countIn = (key) => (occurrences.has(key) ? occurrences.get(key) : dropped[key] || 0);
+  for (const tx of transactions) {
+    tx.keyOccurrence = 0;
+    tx.storedDuplicate = "";
+    tx.removeStored = null;
+    tx.replacesStored = null;
+    if (SKIPPED_IMPORT_STATUSES.includes(tx.status) || tx.status === "možen dvojnik") continue;
+    const key = transactionKey(tx);
+    const row = importDraft.rows[tx.index];
+    const rawBalance = String(readMapped(row, "balance") || "").trim();
+    const lineKey = JSON.stringify(row);
+    if ((rawBalance || tx.startedAt) && sameLine.has(lineKey)) {
+      tx.status = "možen dvojnik";
+      tx.confidence = "high";
+      tx.ruleSource = "ponovljeno v tej datoteki";
+      continue;
+    }
+    sameLine.add(lineKey);
+    const stampId = `${key}|${tx.startedAt}`;
+    if (tx.startedAt) fileStamps.set(stampId, fileStampCount(stampId) + 1);
+    if (tx.startedAt && (storedKeyInfo(key).stamps.get(tx.startedAt) || 0) >= fileStampCount(stampId)) {
+      tx.status = "možen dvojnik";
+      tx.storedDuplicate = "stamp";
+      tx.ruleSource = "že uvoženo";
+      continue;
+    }
+    const occurrence = countIn(key);
+    occurrences.set(key, occurrence + 1);
+    tx.keyOccurrence = occurrence;
+    if (isDuplicateTransaction(tx, occurrence)) {
+      tx.status = "možen dvojnik";
+      tx.storedDuplicate = "count";
+      tx.ruleSource = "že uvoženo";
+    }
+  }
+  const claimedStamps = new Map();
+  const stampSurplus = (key, stamp) => {
+    const id = `${key}|${stamp}`;
+    return (storedKeyInfo(key, { importedOnly: true }).stamps.get(stamp) || 0) - fileStampCount(id) - (claimedStamps.get(id) || 0);
+  };
+  const claimStamp = (key, stamp) => claimedStamps.set(`${key}|${stamp}`, (claimedStamps.get(`${key}|${stamp}`) || 0) + 1);
+  const claimedLegacy = new Map();
+  const legacySurplus = (key) => storedKeyInfo(key, { importedOnly: true }).legacy - countIn(key) - (claimedLegacy.get(key) || 0);
+  const claimLegacy = (key) => claimedLegacy.set(key, (claimedLegacy.get(key) || 0) + 1);
+  for (const tx of transactions) {
+    if (tx.status !== "preklicano") continue;
+    const key = transactionKey(tx);
+    if (tx.startedAt && stampSurplus(key, tx.startedAt) > 0) {
+      claimStamp(key, tx.startedAt);
+      tx.removeStored = { key, stamp: tx.startedAt };
+    } else if (legacySurplus(key) > 0) {
+      claimLegacy(key);
+      tx.removeStored = { key, stamp: "" };
+    } else {
+      continue;
+    }
+    tx.ruleSource = "preklicano – prej uvoženo plačilo bo odstranjeno";
+  }
+  const inside = statementDaysInside(transactions);
+  for (const tx of transactions) {
+    if (SKIPPED_IMPORT_STATUSES.includes(tx.status) || tx.status === "možen dvojnik" || tx.pocket || tx.status === "interni transfer") continue;
+    const candidates = importedHoldKeys(tx);
+    let hold = tx.startedAt
+      ? candidates.find((item) => item.stamp === tx.startedAt && stampSurplus(item.key, item.stamp) > 0)
+      : null;
+    if (hold) {
+      claimStamp(hold.key, hold.stamp);
+    } else if (inside(tx)) {
+      hold = candidates.find((item) => !item.stamp && legacySurplus(item.key) > 0);
+      if (hold) claimLegacy(hold.key);
+    }
+    if (!hold) continue;
+    tx.replacesStored = { key: hold.key, stamp: hold.stamp };
+    tx.ruleSource = `${tx.ruleSource ? `${tx.ruleSource}; ` : ""}zamenja prej uvoženo rezervacijo ${money(Math.abs(Number(hold.key.split("|")[1])))}`;
+  }
+}
+
+// True when the row's day is strictly between the first and last day of this statement for its
+// account, so every payment of that day is in the file.
+function statementDaysInside(transactions) {
+  const ranges = new Map();
+  for (const tx of transactions) {
+    if (!tx.date || tx.status === "nepopolno") continue;
+    const account = normalizeText(tx.account || "Revolut");
+    const range = ranges.get(account) || { first: tx.date, last: tx.date };
+    if (tx.date < range.first) range.first = tx.date;
+    if (tx.date > range.last) range.last = tx.date;
+    ranges.set(account, range);
+  }
+  return (tx) => {
+    const range = ranges.get(normalizeText(tx.account || "Revolut"));
+    return Boolean(range) && tx.date > range.first && tx.date < range.last;
+  };
+}
+
+// Imported payments on the same day with the same text, account and currency but another amount,
+// as { key, stamp } (stamp "" for records without a start time).
+function importedHoldKeys(tx) {
+  const sameText = (item) => item.date === tx.date && normalizeText(item.description) === normalizeText(tx.description)
+    && (item.currency || "EUR") === (tx.currency || "EUR") && normalizeText(item.account || "Revolut") === normalizeText(tx.account || "Revolut")
+    && Math.abs(Number(item.amount)).toFixed(2) !== Math.abs(Number(tx.amount)).toFixed(2)
+    && Math.sign(Number(item.amount)) === Math.sign(Number(tx.amount));
+  const rows = (state.transactions || [])
+    .filter((item) => isImportedPaymentRow(item))
+    .map((item) => ({ date: item.date, description: item.originalDescription || item.description, amount: item.amount, currency: item.currency, account: item.account, stamp: item.importStartedAt || "" }));
+  const ledger = [...(state.expenses || []).map((item) => ({ item, sign: -1 })), ...(state.incomes || []).map((item) => ({ item, sign: 1 }))]
+    .filter(({ item }) => item.importSource)
+    .map(({ item, sign }) => ({ date: item.date, description: item.originalDescription || item.name, amount: item.originalAmount ?? sign * Math.abs(Number(item.amount)), currency: item.currency, account: item.account || item.source, stamp: item.importStartedAt || "" }));
+  const seen = new Set();
+  return [...rows, ...ledger].filter(sameText).map((item) => ({ key: transactionKey(item), stamp: item.stamp }))
+    .filter((item) => {
+      const id = `${item.key}|${item.stamp}`;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
 }
 
 // Shows in the import preview which bill a payback most likely covers (also bills in the same file).
@@ -7072,7 +7234,7 @@ function statementBalances({ includeOtherAccounts = false } = {}) {
   importDraft.rows.forEach((row, index) => {
     const rawBalance = String(readMapped(row, "balance") || "").trim();
     const tx = transactions[index];
-    if (!rawBalance || !tx?.date || tx.status === "preklicano" || tx.status === "nepopolno") return;
+    if (!rawBalance || !tx?.date || SKIPPED_IMPORT_STATUSES.includes(tx.status)) return;
     if (normalizeText(tx.currency || "EUR") !== "eur" || (!includeOtherAccounts && !isRevolutAccountReference(tx.account))) return;
     if (!byAccount.has(tx.account)) byAccount.set(tx.account, []);
     byAccount.get(tx.account).push({ index, date: tx.date, balance: parseAmount(rawBalance) });
@@ -7489,30 +7651,101 @@ function transactionKey(tx) {
   return [tx.date, Math.abs(Number(tx.amount || 0)).toFixed(2), normalizeText(tx.description), tx.currency || "EUR", normalizeText(tx.account || "Revolut")].join("|");
 }
 
-function isDuplicateTransaction(tx) {
-  const targetKey = transactionKey(tx);
-  if ((state.transactions || []).some((item) => transactionKey({
+function storedTransactionKey(item) {
+  return transactionKey({
     date: item.date,
     amount: item.amount,
     description: item.originalDescription || item.description,
     currency: item.currency || "EUR",
     account: item.account || "Revolut",
-  }) === targetKey)) return true;
-  const importedItems = [...state.incomes, ...state.expenses].filter((item) => item.importSource);
-  return importedItems.some((item) => transactionKey({
+  });
+}
+
+function storedLedgerKey(item) {
+  return transactionKey({
     date: item.date,
     amount: item.originalAmount ?? item.amount,
     description: item.originalDescription || item.name,
     currency: item.currency || "EUR",
     account: item.account || item.source || "Revolut",
-  }) === targetKey);
+  });
+}
+
+// Records the app holds with this key: start times, how many have none, and the total. An imported
+// payment is stored as a transaction row and (once confirmed) as an expense or income, so the two
+// lists are not added up. importedOnly: only records an import may remove.
+function storedKeyInfo(targetKey, { importedOnly = false } = {}) {
+  const rows = (state.transactions || []).filter((item) => (importedOnly ? isImportedPaymentRow(item) : !item.balanceAdjustment) && storedTransactionKey(item) === targetKey);
+  const ledger = [...state.incomes, ...state.expenses].filter((item) => item.importSource && storedLedgerKey(item) === targetKey);
+  const withoutStamp = (list) => list.filter((item) => !item.importStartedAt).length;
+  const perStamp = (list) => list.reduce((counts, item) => (item.importStartedAt ? counts.set(item.importStartedAt, (counts.get(item.importStartedAt) || 0) + 1) : counts), new Map());
+  const rowStamps = perStamp(rows);
+  const ledgerStamps = perStamp(ledger);
+  return {
+    stamps: new Map([...new Set([...rowStamps.keys(), ...ledgerStamps.keys()])].map((stamp) => [stamp, Math.max(rowStamps.get(stamp) || 0, ledgerStamps.get(stamp) || 0)])),
+    legacy: Math.max(withoutStamp(rows), withoutStamp(ledger)),
+    total: Math.max(rows.length, ledger.length),
+  };
+}
+
+// An imported card payment or income row (never a hand-entered one, a transfer or a balance correction).
+function isImportedPaymentRow(item) {
+  return Boolean(item.importId) && !item.balanceAdjustment && !item.transferManaged && item.type !== "interni transfer";
+}
+
+
+// For rows not matched by start time: is there a stored record without a start time left for it?
+// occurrence: how many such identical rows come before this one in the statement.
+function isDuplicateTransaction(tx, occurrence = 0) {
+  const info = storedKeyInfo(transactionKey(tx));
+  return (tx.startedAt ? info.legacy : info.total) > occurrence;
+}
+
+// Removes one earlier imported payment with this key (a released or replaced card hold), with its
+// balance effect. Returns copies of what was removed so undoing the import can put it back.
+function removeImportedByKey(key, stamp = "") {
+  const clone = (item) => (item ? JSON.parse(JSON.stringify(item)) : null);
+  const sameStamp = (item) => (item.importStartedAt || "") === stamp;
+  const row = (state.transactions || []).find((item) => isImportedPaymentRow(item) && sameStamp(item) && storedTransactionKey(item) === key);
+  if (row) {
+    const snapshot = {
+      transaction: clone(row),
+      expense: clone((state.expenses || []).find((item) => item.id === row.linkedExpenseId)),
+      income: clone((state.incomes || []).find((item) => item.id === row.linkedIncomeId)),
+    };
+    removeLinkedLedger(row);
+    removeRecordById("transactions", row.id);
+    return { date: row.date, description: row.originalDescription || row.description, amount: Number(row.amount), ...snapshot };
+  }
+  const expense = (state.expenses || []).find((item) => item.importSource && sameStamp(item) && storedLedgerKey(item) === key);
+  if (expense) {
+    const snapshot = { transaction: null, expense: clone(expense), income: null };
+    deleteExpenseRecord(expense.id, false);
+    return { date: expense.date, description: expense.originalDescription || expense.name, amount: -Math.abs(Number(expense.amount)), ...snapshot };
+  }
+  const income = (state.incomes || []).find((item) => item.importSource && sameStamp(item) && storedLedgerKey(item) === key);
+  if (income) {
+    const snapshot = { transaction: null, expense: null, income: clone(income) };
+    deleteIncomeRecord(income.id, false);
+    return { date: income.date, description: income.originalDescription || income.name, amount: Number(income.amount), ...snapshot };
+  }
+  return null;
+}
+
+// Undo: put back the payments an import removed, with their balance effect.
+function restoreRemovedImports(entries) {
+  for (const entry of entries || []) {
+    if (entry.expense) upsertExpense(entry.expense, false, { silent: true });
+    if (entry.income) upsertIncome(entry.income, false, { silent: true, deferReimbursementLink: true });
+    if (entry.transaction) state.transactions = [entry.transaction, ...(state.transactions || [])];
+  }
 }
 
 function ensureRevolutSavingsAccount() {
   const existing = revolutSavingsAccount();
   if (existing) return { account: existing, created: false };
   const savingsRows = (importDraft.transactions || [])
-    .filter((tx) => isSavingsProduct(tx.product) && !["nepopolno", "preklicano"].includes(tx.status))
+    .filter((tx) => isSavingsProduct(tx.product) && !SKIPPED_IMPORT_STATUSES.includes(tx.status))
     .sort((a, b) => a.date.localeCompare(b.date) || a.index - b.index);
   if (!savingsRows.length) return { account: null, created: false };
   const first = savingsRows[0];
@@ -7587,15 +7820,24 @@ function confirmImportDraft() {
   const expenseRows = [];
   let skippedDuplicates = 0;
   let skippedTransfers = 0;
+  const removedReleased = [];
   const savings = ensureRevolutSavingsAccount();
   for (const tx of importDraft.transactions) {
     if (tx.status === "možen dvojnik") {
       skippedDuplicates++;
       continue;
     }
-    if (tx.status === "preklicano" || tx.pocket === "paired") {
+    if (SKIPPED_IMPORT_STATUSES.includes(tx.status) || tx.pocket === "paired") {
       if (tx.pocket === "paired") skippedTransfers++;
+      if (tx.removeStored) {
+        const removed = removeImportedByKey(tx.removeStored.key, tx.removeStored.stamp);
+        if (removed) removedReleased.push(removed);
+      }
       continue;
+    }
+    if (tx.replacesStored) {
+      const removed = removeImportedByKey(tx.replacesStored.key, tx.replacesStored.stamp);
+      if (removed) removedReleased.push(removed);
     }
     if (tx.pocket === "create") {
       const revolut = accountByCanonicalKey("revolut");
@@ -7655,6 +7897,8 @@ function confirmImportDraft() {
       importId,
       fileName: importDraft.fileName,
       originalDescription: tx.description,
+      importStartedAt: tx.startedAt || "",
+      importState: tx.importState || "",
       note: "",
     };
     transactionRows.push(transactionRow);
@@ -7677,6 +7921,8 @@ function confirmImportDraft() {
         currency: tx.currency,
         originalAmount: tx.amount,
         originalDescription: tx.description,
+        importStartedAt: tx.startedAt || "",
+        importState: tx.importState || "",
         importId,
         importSource: sourceLabel,
         importConfidence: tx.confidence,
@@ -7696,6 +7942,8 @@ function confirmImportDraft() {
         account: tx.account,
         originalAmount: tx.amount,
         originalDescription: tx.description,
+        importStartedAt: tx.startedAt || "",
+        importState: tx.importState || "",
         importId,
         importSource: sourceLabel,
         importConfidence: tx.confidence,
@@ -7733,9 +7981,10 @@ function confirmImportDraft() {
     expenseIds: expenseRows.map((row) => row.id),
     createdAccountIds: savings.created ? [savings.account.id] : [],
     reconciliation: reconciliation.report,
+    removedReleased,
   }, ...(state.importHistory || [])];
   refreshClosedMonthsAfterCorrection(
-    closedPeriodsForDates([...incomeRows, ...expenseRows, ...transactionRows, ...reconciliation.adjustments].map((row) => row.date).concat(reimbursementDates)),
+    closedPeriodsForDates([...incomeRows, ...expenseRows, ...transactionRows, ...reconciliation.adjustments, ...removedReleased].map((row) => row.date).concat(reimbursementDates)),
     `Uvoz ${importDraft.fileName}`
   );
   importDraft = null;
@@ -7743,6 +7992,9 @@ function confirmImportDraft() {
   render();
   const messages = [];
   if (savings.created) messages.push(`Ustvarjen je nov račun "${savings.account.name}".`);
+  if (removedReleased.length) {
+    messages.push(`Odstranjenih ${removedReleased.length} prej uvoženih rezervacij (banka jih je preklicala ali zaključila z drugim zneskom): ${removedReleased.map((row) => `${row.description} ${money(Math.abs(row.amount))} (${row.date})`).join(", ")}.`);
+  }
   reconciliation.report.forEach((item) => {
     const pendingNote = item.pending ? ` Transakcije za pregled (${signed(item.pending)}) se bodo upoštevale, ko jih potrdiš.` : "";
     messages.push(Math.abs(item.difference) < 0.01
@@ -7829,10 +8081,11 @@ function undoLastImport() {
   state.transactions = (state.transactions || []).filter((item) => !transactionIds.has(item.id));
   incomeIds.forEach((id) => deleteIncomeRecord(id));
   expenseIds.forEach((id) => deleteExpenseRecord(id));
+  restoreRemovedImports(last.removedReleased);
   const createdAccountIds = new Set(last.createdAccountIds || []);
   state.accounts = (state.accounts || []).filter((account) => !createdAccountIds.has(account.id));
   state.importHistory = rest;
-  refreshClosedMonthsAfterCorrection(closedPeriodsForDates(undoneDates), `Razveljavljen uvoz ${last.fileName}`);
+  refreshClosedMonthsAfterCorrection(closedPeriodsForDates([...undoneDates, ...(last.removedReleased || []).map((entry) => entry.date)]), `Razveljavljen uvoz ${last.fileName}`);
   save();
   render();
 }
@@ -9120,7 +9373,7 @@ function bind() {
     tx.confidence = "manual";
     tx.ruleSource = "ročno potrjeno";
     tx.manualChanged = true;
-    tx.status = tx.category === "za pregled" ? "za pregled" : isDuplicateTransaction(tx) ? "možen dvojnik" : isInternalTransfer(tx) ? "interni transfer" : "pripravljeno";
+    rebuildImportDraft();
     render();
   }));
   document.querySelectorAll("[data-remember-rule]").forEach((checkbox) => checkbox.addEventListener("change", () => {
