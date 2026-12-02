@@ -8,7 +8,7 @@ const PROFILE_DATA_PREFIX = `${STORAGE_KEY}:profil:`;
 const BACKEND_CONFIG_KEY = "financa-google-backend-v1";
 const BACKUP_STORAGE_PREFIX = "financa-varnostne-kopije-v1:";
 const DEFAULT_CLOUD_ENDPOINT = "";
-const APP_VERSION = "122";
+const APP_VERSION = "123";
 const DATA_SCHEMA_VERSION = 3;
 
 const now = new Date();
@@ -2574,12 +2574,14 @@ function reconstructInvestmentsAsOf(cutoffDate) {
     .filter(Boolean);
 }
 
-function reconstructAccountsAsOf(cutoffDate) {
+// laterIds: records of the cutoff day that came after the moment being reconstructed.
+function reconstructAccountsAsOf(cutoffDate, laterIds = new Set()) {
   const original = state.accounts;
   state.accounts = structuredClone(original || []);
+  const after = (item) => item.date > cutoffDate || (item.date === cutoffDate && laterIds.has(item.id));
   try {
-    (state.expenses || []).filter((item) => item.date > cutoffDate).forEach(restoreExpenseBalance);
-    (state.incomes || []).filter((item) => item.date > cutoffDate).forEach(restoreIncomeBalance);
+    (state.expenses || []).filter(after).forEach(restoreExpenseBalance);
+    (state.incomes || []).filter(after).forEach(restoreIncomeBalance);
     (state.transactions || []).filter((item) => item.transferManaged && item.date > cutoffDate).forEach(restoreTransferBalance);
     (state.transactions || []).filter((item) => item.balanceAdjustment && item.date > cutoffDate).forEach(restoreBalanceAdjustment);
     return state.accounts;
@@ -6590,6 +6592,11 @@ function filteredImportTransactions() {
   return importDraft.transactions;
 }
 
+function forgetDroppedStatementRows() {
+  delete importDraft.closingBalances;
+  delete importDraft.droppedRows;
+}
+
 function removeImportDuplicates() {
   if (!importDraft) return;
   rebuildImportDraft();
@@ -6606,6 +6613,12 @@ function removeImportDuplicates() {
   });
   importDraft.droppedKeyCounts = dropped;
   importDraft.droppedStampCounts = droppedStamps;
+  importDraft.closingBalances ||= { own: statementBalances(), all: statementBalances({ includeOtherAccounts: true }) };
+  importDraft.droppedRows = [
+    ...(importDraft.droppedRows || []),
+    ...importDraft.transactions.filter((tx) => duplicateIndexes.has(tx.index))
+      .map((tx) => ({ account: tx.account, date: tx.date, startedAt: tx.startedAt || "", key: transactionKey(tx), lookalikeIds: tx.lookalikeIds || [] })),
+  ];
   importDraft.rows = importDraft.rows.filter((_, index) => !duplicateIndexes.has(index));
   importDraft.transactions = [];
   rebuildImportDraft();
@@ -6972,6 +6985,7 @@ function detectRevolutMapping(headers) {
 
 function rebuildImportDraft() {
   if (!importDraft) return;
+  const usedManualTransfers = new Set();
   importDraft.transactions = importDraft.rows.map((row, index) => {
     const descriptionParts = [readMapped(row, "description"), readMapped(row, "reference")]
       .map((part) => String(part || "").trim())
@@ -7030,7 +7044,7 @@ function rebuildImportDraft() {
       tx.pocket = isSavingsProduct(product) || !hasPocketCounterpart(tx, index) ? "create" : "paired";
       tx.ruleSource = tx.pocket === "paired" ? "par prenosa na varčevanje" : "prenos na varčevanje";
       if (tx.pocket === "create" && (state.transactions || []).some((item) => item.importKey === transactionKey(tx))) tx.status = "možen dvojnik";
-    } else if (tx.status !== "nepopolno" && hasMatchingManualTransfer(tx)) {
+    } else if (tx.status !== "nepopolno" && (tx.manualTransferId = matchingManualTransfer(tx, usedManualTransfers))) {
       tx.status = "možen dvojnik";
       tx.category = "interni transfer";
       tx.subcategory = "že ročno zabeležen prenos";
@@ -7133,6 +7147,16 @@ function markImportDuplicates(transactions) {
       tx.ruleSource = "že uvoženo";
     }
   }
+  const fileKeys = new Set(transactions.filter((tx) => !SKIPPED_IMPORT_STATUSES.includes(tx.status)).map((tx) => transactionKey(tx)));
+  const usedRecords = new Set(transactions.map((tx) => tx.manualTransferId).filter(Boolean));
+  for (const [tx, match] of storedLookalikes(transactions, fileKeys, usedRecords)) {
+    tx.status = "možen dvojnik";
+    tx.storedDuplicate = "lookalike";
+    tx.lookalikeIds = match.ids;
+    tx.ruleSource = match.otherAccount
+      ? `že vneseno na računu ${match.account} – preveri, na katerem računu je res`
+      : `že uvoženo kot "${match.description}"`;
+  }
   const claimedStamps = new Map();
   const stampSurplus = (key, stamp) => {
     const id = `${key}|${stamp}`;
@@ -7191,6 +7215,98 @@ function statementDaysInside(transactions) {
     const range = ranges.get(normalizeText(tx.account || "Revolut"));
     return Boolean(range) && tx.date > range.first && tx.date < range.last;
   };
+}
+
+// Words of a payment text without punctuation, for comparing texts Revolut changed between exports.
+// Place names, generic payment words and numbers (card endings) say nothing about the shop.
+const LOOKALIKE_COMMON_WORDS = new Set([
+  "ljubljana", "maribor", "celje", "koper", "kranj", "slovenija", "slovenia", "card", "payment", "placilo", "nakup", "transfer",
+  "trgovina", "store", "shop", "market", "center", "kavarna", "lekarna", "gostilna", "restavracija", "paypal", "google", "apple", "amazon",
+]);
+
+function plainDescription(text) {
+  return normalizeText(text).replace(/['’`]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function descriptionWords(text) {
+  return plainDescription(text).split(" ").filter((word) => word.length >= 4 && !/^\d+$/.test(word) && !LOOKALIKE_COMMON_WORDS.has(word));
+}
+
+// 3: same text, or one contains the other; 1.x: x shared words; 0: unrelated.
+function descriptionLikeness(a, b) {
+  const first = plainDescription(a);
+  const second = plainDescription(b);
+  if (!first || !second) return 0;
+  if (` ${first} `.includes(` ${second} `) || ` ${second} `.includes(` ${first} `)) return 3;
+  const words = new Set(descriptionWords(a));
+  const shared = new Set(descriptionWords(b).filter((word) => words.has(word))).size;
+  return shared ? 1 + Math.min(shared, 9) / 10 : 0;
+}
+
+// Stored records that are statement rows under another key (see markImportDuplicates): same day,
+// amount, currency and direction, and either the same account with a like text (Revolut renames
+// shops between exports), a hand-made transfer to or from this account for a row that reads as a
+// transfer, or the same text on another account. The best pairs are taken first; each record once.
+function storedLookalikes(transactions, fileKeys, usedRecords) {
+  const savingsName = normalizeText(revolutSavingsAccount()?.name || REVOLUT_SAVINGS_NAME);
+  const rowsByLedgerId = new Map();
+  for (const row of state.transactions || []) {
+    for (const id of [row.linkedExpenseId, row.linkedIncomeId].filter(Boolean)) rowsByLedgerId.set(id, [...(rowsByLedgerId.get(id) || []), row.id]);
+  }
+  const bucket = (date, cents, currency) => `${date}|${cents}|${currency}`;
+  const records = new Map();
+  const add = (record) => {
+    if (record.ids.some((id) => usedRecords.has(id)) || fileKeys.has(record.key)) return;
+    const id = bucket(record.item.date, amountCents(record.amount), record.item.currency || "EUR");
+    records.set(id, [...(records.get(id) || []), record]);
+  };
+  for (const item of state.transactions || []) {
+    if (item.balanceAdjustment) continue;
+    add({
+      item, ids: [item.id, item.linkedExpenseId, item.linkedIncomeId].filter(Boolean), sign: Math.sign(Number(item.amount || item.balanceImpact || 0)),
+      description: item.originalDescription || item.description, account: item.account || "", amount: item.amount || item.balanceImpact, key: storedTransactionKey(item),
+    });
+  }
+  for (const [list, sign] of [[state.expenses || [], -1], [state.incomes || [], 1]]) {
+    for (const item of list) {
+      add({
+        item, ids: [item.id, ...(rowsByLedgerId.get(item.id) || [])], sign,
+        description: item.originalDescription || item.name, account: item.account || item.source || "", amount: item.originalAmount ?? item.amount, key: storedLedgerKey(item),
+      });
+    }
+  }
+  const pairs = [];
+  transactions.forEach((tx, order) => {
+    if (SKIPPED_IMPORT_STATUSES.includes(tx.status) || tx.status === "možen dvojnik" || tx.pocket) return;
+    const account = normalizeText(tx.account || "Revolut");
+    const sign = Math.sign(Number(tx.amount || 0));
+    for (const record of records.get(bucket(tx.date, amountCents(tx.amount), tx.currency || "EUR")) || []) {
+      const { item } = record;
+      if (item.importStartedAt && tx.startedAt && item.importStartedAt !== tx.startedAt) continue;
+      let score = 0;
+      let otherAccount = false;
+      if (item.transferManaged) {
+        const sides = String(record.account).split(/→|->/).map((name) => normalizeText(name.trim()));
+        const here = sides.length === 2 && sides[sign > 0 ? 1 : 0] === account && !sides.includes(savingsName);
+        if (here && readsAsTransfer(tx)) score = 2;
+      } else if (record.sign === sign) {
+        if (normalizeText(record.account) === account) score = descriptionLikeness(record.description, tx.description);
+        else if (normalizeText(record.description) === normalizeText(tx.description)) {
+          score = 0.5;
+          otherAccount = true;
+        }
+      }
+      if (score) pairs.push({ tx, record, score, order, otherAccount });
+    }
+  });
+  pairs.sort((a, b) => b.score - a.score || a.order - b.order);
+  const matches = new Map();
+  for (const { tx, record, otherAccount } of pairs) {
+    if (matches.has(tx) || record.ids.some((id) => usedRecords.has(id))) continue;
+    record.ids.forEach((id) => usedRecords.add(id));
+    matches.set(tx, { description: record.description, account: record.account, otherAccount, ids: record.ids });
+  }
+  return matches;
 }
 
 // Imported payments on the same day with the same text, account and currency but another amount,
@@ -7276,6 +7392,8 @@ function isRevolutAccountReference(reference) {
 // last row in the file carries the closing Balance (row dates are start dates and can be out of order).
 function statementBalances({ includeOtherAccounts = false } = {}) {
   if (!importDraft?.mapping?.balance) return [];
+  // Taken before duplicates were dropped from the preview: the last row may have been one of them.
+  if (importDraft.closingBalances) return importDraft.closingBalances[includeOtherAccounts ? "all" : "own"];
   const transactions = importDraft.transactions || [];
   const byAccount = new Map();
   importDraft.rows.forEach((row, index) => {
@@ -7656,24 +7774,49 @@ function accountMatchesReference(account, reference) {
 
 // Money in must land on the transfer's target account, money out must leave its source account:
 // a Revolut card payment of 88 is not the bank -> Revolut top-up of 88 on the same day.
+function transferSideAccount(transfer, side) {
+  const names = String(transfer.account || "").split(/→|->/).map((part) => part.trim());
+  const name = names.length === 2 ? (side === "from" ? names[0] : names[1]) : "";
+  const byId = (state.accounts || []).find((account) => account.id === transfer[`${side}AccountId`]);
+  if (byId && (!name || normalizeText(byId.name) === normalizeText(name))) return byId;
+  return (name && findExpenseAccount(name)) || byId || null;
+}
+
 function transferAccountDirectionMatches(tx, transfer) {
-  const fromAccount = (state.accounts || []).find((account) => account.id === transfer.fromAccountId);
-  const toAccount = (state.accounts || []).find((account) => account.id === transfer.toAccountId);
+  const fromAccount = transferSideAccount(transfer, "from");
+  const toAccount = transferSideAccount(transfer, "to");
   const side = Number(tx.amount || 0) > 0 ? toAccount : Number(tx.amount || 0) < 0 ? fromAccount : null;
   if (!side) return false;
   return accountMatchesReference(side, tx.account) || (accountLooksLikeRevolut(side) && accountLooksLikeRevolut(tx.account));
 }
 
-function hasMatchingManualTransfer(tx) {
+// A card payment or money to/from a person is never one of the user's own transfers.
+function canBeOwnTransfer(tx) {
+  return !/card payment/.test(normalizeText(tx.kind)) && !isPersonTransferText(tx.description, tx.kind);
+}
+
+// A statement row that reads as a transfer: top-up, own account, cash withdrawal.
+function readsAsTransfer(tx) {
+  const text = normalizeText(`${tx.description} ${tx.reference || ""} ${tx.kind || ""}`);
+  return (isTransferLikeText(text) || isBankToRevolutTransfer(tx) || isCashWithdrawalTransfer(tx) || text.includes("revolut")) && canBeOwnTransfer(tx);
+}
+
+// The id of a stored hand-made transfer that is this row (the closest in date); each transfer is one row.
+function matchingManualTransfer(tx, used) {
   const cents = amountCents(tx.amount);
-  if (!cents || !tx.date) return false;
-  return (state.transactions || []).some((item) =>
-    item.transferManaged
-    && item.status === "interni transfer"
-    && amountCents(item.amount || item.balanceImpact) === cents
-    && daysBetweenDates(item.date, tx.date) <= 4
-    && transferAccountDirectionMatches(tx, item)
-  );
+  if (!cents || !tx.date || !canBeOwnTransfer(tx)) return "";
+  const match = (state.transactions || [])
+    .filter((item) =>
+      item.transferManaged
+      && item.status === "interni transfer"
+      && !used.has(item.id)
+      && amountCents(item.amount || item.balanceImpact) === cents
+      && daysBetweenDates(item.date, tx.date) <= 4
+      && transferAccountDirectionMatches(tx, item))
+    .sort((a, b) => daysBetweenDates(a.date, tx.date) - daysBetweenDates(b.date, tx.date))[0];
+  if (!match) return "";
+  used.add(match.id);
+  return match.id;
 }
 
 function hasOppositeImportTransfer(tx, rows, currentIndex) {
@@ -7820,16 +7963,99 @@ function restoreBalanceAdjustment(adjustment) {
   );
 }
 
+// Records of the statement's last day on this account that the statement does not hold and that came
+// after its last row (by start time, or, without one, when the statement began on an earlier day):
+// the statement was exported before them, so its closing balance does not include them.
+function recordsAfterStatement(account, balance) {
+  const { date } = balance;
+  const statementRows = [
+    ...(importDraft?.transactions || []).filter((tx) => !SKIPPED_IMPORT_STATUSES.includes(tx.status))
+      .map((tx) => ({ account: tx.account, date: tx.date, startedAt: tx.startedAt || "", key: transactionKey(tx), lookalikeIds: tx.lookalikeIds })),
+    ...(importDraft?.droppedRows || []),
+  ].filter((row) => normalizeText(row.account) === normalizeText(balance.account));
+  const rows = statementRows.filter((row) => row.date === date);
+  const firstDate = statementRows.map((row) => row.date).sort()[0] || date;
+  const lastStamp = rows.map((row) => row.startedAt).sort().at(-1) || "";
+  const left = new Map();
+  rows.forEach((row) => left.set(row.key, (left.get(row.key) || 0) + 1));
+  const matched = new Set(rows.flatMap((tx) => tx.lookalikeIds || []));
+  const here = (item) => item.balanceAccountId === account.id || normalizeText(item.account) === normalizeText(account.name);
+  const afterLastRow = (item) => (item.importStartedAt
+    ? Boolean(lastStamp) && item.importStartedAt > lastStamp
+    : Boolean(item.importId || item.importSource) && firstDate < date);
+  const later = new Set();
+  const consume = (item, key) => {
+    if (matched.has(item.id)) return;
+    if (left.get(key)) left.set(key, left.get(key) - 1);
+    else if (afterLastRow(item)) later.add(item.id);
+  };
+  [...(state.expenses || []), ...(state.incomes || [])].filter((item) => item.date === date && here(item)).forEach((item) => consume(item, storedLedgerKey(item)));
+  (state.transactions || [])
+    .filter((tx) => tx.date === date && tx.status === "za pregled" && !tx.linkedExpenseId && !tx.linkedIncomeId && here(tx))
+    .forEach((tx) => consume(tx, storedTransactionKey(tx)));
+  return later;
+}
+
+const STATEMENT_ADJUSTMENT_TEXT = "Uskladitev stanja z izpiskom";
+
+// Earlier statement adjustments of these accounts inside the period this statement covers: it holds
+// every movement of that period, so it is checked once, at its end, instead.
+function removeCoveredAdjustments(balances) {
+  const removed = [];
+  const positions = [];
+  const original = state.transactions || [];
+  for (const item of balances) {
+    const account = statementAccount(item.account);
+    if (!account) continue;
+    const dates = [
+      ...(importDraft.transactions || []).filter((tx) => !SKIPPED_IMPORT_STATUSES.includes(tx.status)),
+      ...(importDraft.droppedRows || []),
+    ].filter((row) => normalizeText(row.account) === normalizeText(item.account)).map((row) => row.date).sort();
+    if (!dates.length) continue;
+    const covered = (tx) => tx.balanceAdjustment && tx.adjustmentAccountId === account.id
+      && String(tx.description || "").startsWith(STATEMENT_ADJUSTMENT_TEXT)
+      && tx.date > dates[0] && tx.date <= item.date;
+    const found = (state.transactions || []).filter(covered);
+    found.forEach(restoreBalanceAdjustment);
+    removed.push(...found);
+    positions.push(...found.map((tx) => original.indexOf(tx)));
+    state.transactions = (state.transactions || []).filter((tx) => !covered(tx));
+  }
+  return { removed, positions };
+}
+
+// positions: where each was in the list before any was removed.
+function restoreCoveredAdjustments(adjustments, positions = []) {
+  const list = [...(state.transactions || [])];
+  (adjustments || [])
+    .map((adjustment, index) => ({ adjustment, at: positions[index] ?? 0 }))
+    .sort((a, b) => a.at - b.at)
+    .forEach(({ adjustment, at }) => {
+      const impact = Number(adjustment.balanceImpact || 0);
+      state.accounts = (state.accounts || []).map((account) =>
+        account.id === adjustment.adjustmentAccountId ? { ...account, balance: Number(account.balance || 0) + impact } : account
+      );
+      list.splice(Math.min(at, list.length), 0, adjustment);
+    });
+  state.transactions = list;
+}
+
 function reconcileWithStatement(balances, sourceLabel, importId) {
   const adjustments = [];
   const report = [];
   for (const item of balances) {
     const account = statementAccount(item.account);
     if (!account) continue;
-    const pending = pendingReviewAmount(item.account, item.date);
-    const appBalance = Number(reconstructAccountsAsOf(item.date).find((row) => row.id === account.id)?.balance || 0) + pending;
+    const later = recordsAfterStatement(account, item);
+    const laterRecords = [...(state.expenses || []), ...(state.incomes || []), ...(state.transactions || [])].filter((row) => later.has(row.id));
+    const laterPending = (state.transactions || []).filter((tx) => later.has(tx.id)).reduce((total, tx) => total + Number(tx.amount || 0), 0);
+    const pending = pendingReviewAmount(item.account, item.date) - laterPending;
+    const appBalance = Number(reconstructAccountsAsOf(item.date, later).find((row) => row.id === account.id)?.balance || 0) + pending;
     const difference = Math.round((item.balance - appBalance) * 100) / 100;
-    report.push({ account: account.name, statement: item.balance, date: item.date, difference, pending });
+    report.push({
+      account: account.name, statement: item.balance, date: item.date, difference, pending,
+      later: laterRecords.map((row) => `${row.originalDescription || row.name || row.description} ${money(Math.abs(Number(row.amount || 0)))}`),
+    });
     if (Math.abs(difference) < 0.01) continue;
     state.accounts = state.accounts.map((row) => (row.id === account.id ? { ...row, balance: Number(row.balance || 0) + difference } : row));
     adjustments.push({
@@ -7999,6 +8225,9 @@ function confirmImportDraft() {
     }
   }
   rememberSelectedRules(importDraft.transactions);
+  // Before this import's rows are added, so undo finds the corrections' places again.
+  const balances = importDraft.reconcile === false ? [] : statementBalances();
+  const { removed: removedAdjustments, positions: removedAdjustmentPositions } = removeCoveredAdjustments(balances);
   state.transactions = [...transactionRows, ...(state.transactions || [])];
   let unmatchedAccountCount = 0;
   incomeRows.slice().reverse().forEach((row) => {
@@ -8012,7 +8241,7 @@ function confirmImportDraft() {
   const reimbursementDates = incomeRows.flatMap((row) => reimbursementReportingDates(linkReimbursementById(row.id)));
   const reconciliation = importDraft.reconcile === false
     ? { adjustments: [], report: [] }
-    : reconcileWithStatement(statementBalances(), sourceLabel, importId);
+    : reconcileWithStatement(balances, sourceLabel, importId);
   const bankMessages = bankStatementMessages();
   state.transactions = [...reconciliation.adjustments, ...state.transactions];
   state.importHistory = [{
@@ -8029,9 +8258,11 @@ function confirmImportDraft() {
     createdAccountIds: savings.created ? [savings.account.id] : [],
     reconciliation: reconciliation.report,
     removedReleased,
+    removedAdjustments,
+    removedAdjustmentPositions,
   }, ...(state.importHistory || [])];
   refreshClosedMonthsAfterCorrection(
-    closedPeriodsForDates([...incomeRows, ...expenseRows, ...transactionRows, ...reconciliation.adjustments, ...removedReleased].map((row) => row.date).concat(reimbursementDates)),
+    closedPeriodsForDates([...incomeRows, ...expenseRows, ...transactionRows, ...reconciliation.adjustments, ...removedReleased, ...removedAdjustments].map((row) => row.date).concat(reimbursementDates)),
     `Uvoz ${importDraft.fileName}`
   );
   importDraft = null;
@@ -8042,7 +8273,11 @@ function confirmImportDraft() {
   if (removedReleased.length) {
     messages.push(`Odstranjenih ${removedReleased.length} prej uvoženih rezervacij (banka jih je preklicala ali zaključila z drugim zneskom): ${removedReleased.map((row) => `${row.description} ${money(Math.abs(row.amount))} (${row.date})`).join(", ")}.`);
   }
+  if (removedAdjustments.length) {
+    messages.push(`Prejšnje uskladitve z izpiskom so nadomeščene, ker ta izpisek pokriva njihovo obdobje: ${removedAdjustments.map((row) => `${signed(row.balanceImpact)} (${row.date})`).join(", ")}.`);
+  }
   reconciliation.report.forEach((item) => {
+    if (item.later?.length) messages.push(`${item.account}: v stanje izpiska se ne štejejo plačila z ${item.date}, opravljena po izvozu izpiska (izpisek jih nima): ${item.later.join(", ")}.`);
     const pendingNote = item.pending ? ` Transakcije za pregled (${signed(item.pending)}) se bodo upoštevale, ko jih potrdiš.` : "";
     messages.push(Math.abs(item.difference) < 0.01
       ? `${item.account}: stanje se ujema z izpiskom (${money(item.statement)} na ${item.date}).${pendingNote}`
@@ -8128,11 +8363,13 @@ function undoLastImport() {
   state.transactions = (state.transactions || []).filter((item) => !transactionIds.has(item.id));
   incomeIds.forEach((id) => deleteIncomeRecord(id));
   expenseIds.forEach((id) => deleteExpenseRecord(id));
+  // Reverse order of removal: the corrections were taken out after the released holds.
+  restoreCoveredAdjustments(last.removedAdjustments, last.removedAdjustmentPositions);
   restoreRemovedImports(last.removedReleased);
   const createdAccountIds = new Set(last.createdAccountIds || []);
   state.accounts = (state.accounts || []).filter((account) => !createdAccountIds.has(account.id));
   state.importHistory = rest;
-  refreshClosedMonthsAfterCorrection(closedPeriodsForDates([...undoneDates, ...(last.removedReleased || []).map((entry) => entry.date)]), `Razveljavljen uvoz ${last.fileName}`);
+  refreshClosedMonthsAfterCorrection(closedPeriodsForDates([...undoneDates, ...[...(last.removedReleased || []), ...(last.removedAdjustments || [])].map((entry) => entry.date)]), `Razveljavljen uvoz ${last.fileName}`);
   save();
   render();
 }
@@ -9405,11 +9642,13 @@ function bind() {
   });
   document.querySelectorAll("[data-map]").forEach((select) => select.addEventListener("change", () => {
     importDraft.mapping[select.dataset.map] = select.value;
+    forgetDroppedStatementRows();
     rebuildImportDraft();
     render();
   }));
   document.querySelectorAll("[data-import-account]").forEach((input) => input.addEventListener("change", () => {
     importDraft.account = input.value || "Revolut";
+    forgetDroppedStatementRows();
     rebuildImportDraft();
     render();
   }));
