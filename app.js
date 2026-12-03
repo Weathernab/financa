@@ -8,7 +8,7 @@ const PROFILE_DATA_PREFIX = `${STORAGE_KEY}:profil:`;
 const BACKEND_CONFIG_KEY = "financa-google-backend-v1";
 const BACKUP_STORAGE_PREFIX = "financa-varnostne-kopije-v1:";
 const DEFAULT_CLOUD_ENDPOINT = "";
-const APP_VERSION = "124";
+const APP_VERSION = "125";
 const DATA_SCHEMA_VERSION = 3;
 
 const now = new Date();
@@ -2369,8 +2369,9 @@ function reportingExpenses(month, year, allocations = reimbursementAllocations()
   return [...rows, ...allocations.offsets.filter((item) => sameMonth(item, "date", month, year) && !isNotMyExpense(item))];
 }
 
+// Money paid back for what the user paid for others is not income, as that payment is not an expense.
 function reportingIncomes(month, year) {
-  return (state.incomes || []).filter((item) => sameMonth(item, "date", month, year) && !isReimbursementIncome(item));
+  return (state.incomes || []).filter((item) => sameMonth(item, "date", month, year) && !isReimbursementIncome(item) && !isNotMyExpense(item));
 }
 
 // The month a reimbursement changes in analytics: the covered expense's month, else its own.
@@ -3894,6 +3895,10 @@ function ledgerTable(collection, rows) {
   return `<table class="tx-table"><thead><tr><th>Datum</th><th>Opis</th><th>${isExpense ? "Skupina" : "Vrsta"}</th><th>Kategorija</th><th>Račun</th><th class="tx-amount">Znesek</th><th></th></tr></thead><tbody>${body}</tbody></table>`;
 }
 
+function sortedSnapshots() {
+  return [...(state.snapshots || [])].sort((a, b) => Number(b.year) - Number(a.year) || Number(b.month) - Number(a.month));
+}
+
 function table(collection, rows, columns) {
   if (["incomes", "expenses"].includes(collection)) return ledgerTable(collection, rows);
   if (!rows.length) return `<div class="empty">Ni vnosov.</div>`;
@@ -4190,8 +4195,9 @@ function rejectReimbursement() {
 // Salary-like incomes are never a friend paying back.
 const PAYBACK_IGNORED_INCOME_CATEGORIES = new Set(["plača", "regres", "nadure", "študentsko delo", "dividende", "obresti", "interni transfer"]);
 
+// By hand also an investment bought and refunded later (e.g. a Crowdcube round that was cancelled).
 function canLinkPaybacks(expense) {
-  return Boolean(expense) && Math.abs(Number(expense.amount || 0)) > 0 && !REIMBURSEMENT_IGNORED_EXPENSE_CATEGORIES.has(expense.category);
+  return Boolean(expense) && Math.abs(Number(expense.amount || 0)) > 0 && (expense.category === "investicije" || !REIMBURSEMENT_IGNORED_EXPENSE_CATEGORIES.has(expense.category));
 }
 
 function paybackExpenseIdForRow(collection, id) {
@@ -4200,7 +4206,8 @@ function paybackExpenseIdForRow(collection, id) {
 }
 
 // Incomes (and paybacks still in review) that could pay back this bill: linked ones first, then
-// paybacks without a bill, then transfers from people, each group by how close in time.
+// paybacks without a bill and money back from an investment for an investment, then transfers from
+// people, each group by how close in time.
 function expensePaybackChoices(expense, limit = 40) {
   const from = shiftIsoDate(expense.date, -REIMBURSEMENT_DAYS_BEFORE);
   const to = shiftIsoDate(expense.date, REIMBURSEMENT_DAYS_AFTER);
@@ -4215,7 +4222,8 @@ function expensePaybackChoices(expense, limit = 40) {
       const linkedHere = reimbursement && income.reimbursedExpenseId === expense.id;
       const otherBill = reimbursement && !linkedHere && income.reimbursedExpenseId ? expensesById.get(income.reimbursedExpenseId) : null;
       const personTransfer = isPersonTransferText(income.originalDescription || income.name || "", "transfer");
-      const rank = linkedHere ? 0 : reimbursement && !otherBill ? 1 : personTransfer || reimbursement ? 2 : 3;
+      const sameCategory = !reimbursement && expense.category === "investicije" && income.category === "investicije";
+      const rank = linkedHere ? 0 : (reimbursement && !otherBill) || sameCategory ? 1 : personTransfer || reimbursement ? 2 : 3;
       return { kind: "income", id: income.id, date: income.date, name: income.name, amount: Math.abs(Number(income.amount || 0)), category: income.category, linkedHere, otherBill, rank, days: daysBetween(expense.date, income.date) };
     });
   const pending = reviewReimbursements()
@@ -5288,7 +5296,7 @@ function typicalMonthlyIncome(month = filters.month, year = filters.year) {
   let period = { month: Number(month), year: Number(year) };
   for (let i = 0; i < 3; i += 1) {
     period = previousMonthPeriod(period.month, period.year);
-    const total = monthlyData(period.month, period.year).incomeTotal;
+    const total = recurringIncomeTotal(period.month, period.year);
     if (total > 0) values.push(total);
   }
   if (!values.length) return 0;
@@ -5544,7 +5552,7 @@ function netWorthView() {
   </section>
   <section class="grid two-col" style="margin-top:14px">
     <div class="card"><div class="card-header"><h3>Gibanje neto vrednosti</h3></div><div class="card-body">${flatNetWorthWarning(snapshotRows)}${trendChart(snapshotRows.map((s) => [monthLabel(s.month, s.year), s.netWorth]))}</div></div>
-    <div class="card"><div class="card-header"><h3>Mesečni posnetki</h3></div><div class="card-body table-wrap">${table("snapshots", state.snapshots, [["Mesec", (r) => `${r.month}/${r.year}`], ["Sredstva", (r) => money(r.assets)], ["Obveznosti", (r) => money(r.liabilities)], ["Neto vrednost", (r) => money(r.netWorth)], ["Opomba", (r) => escapeHtml(r.note || "")]])}</div></div>
+    <div class="card"><div class="card-header"><h3>Mesečni posnetki</h3></div><div class="card-body table-wrap">${table("snapshots", sortedSnapshots(), [["Mesec", (r) => `${r.month}/${r.year}`], ["Sredstva", (r) => money(r.assets)], ["Obveznosti", (r) => money(r.liabilities)], ["Neto vrednost", (r) => money(r.netWorth)], ["Opomba", (r) => escapeHtml(r.note || "")]])}</div></div>
   </section>`;
 }
 
@@ -6005,8 +6013,11 @@ function isRegresIncome(item) {
   return /(^|\s)regres(\s|$)/i.test(searchable);
 }
 
+// Money back from an investment (sold, refunded) is never regular income (new entries get the type
+// "reden" by default, so that type says nothing here).
 function incomeClassification(item) {
   if (isRegresIncome(item)) return "sezonski";
+  if (item?.category === "investicije") return item?.incomeType === "sezonski" ? "sezonski" : "izreden";
   if (["reden", "sezonski", "izreden"].includes(item?.incomeType)) return item.incomeType;
   return "reden";
 }
