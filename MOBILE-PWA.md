@@ -7,7 +7,7 @@ Ta različica je namenjena brezplačni namestitvi na iPhone kot PWA.
 Objavijo se samo statične PWA datoteke in serverless proxy:
 
 - `index.html`
-- `app.js`
+- `app.js` in mapa `js/`
 - `styles.css`
 - `manifest.webmanifest`
 - `service-worker.js`

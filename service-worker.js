@@ -1,8 +1,22 @@
-const CACHE_NAME = "financa-shell-v126";
+const CACHE_NAME = "financa-shell-v127";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./styles.css",
+  "./js/config.js",
+  "./js/storage.js",
+  "./js/sync.js",
+  "./js/ledger.js",
+  "./js/views.js",
+  "./js/insights.js",
+  "./js/simple.js",
+  "./js/reports.js",
+  "./js/import-view.js",
+  "./js/file-parsers.js",
+  "./js/import.js",
+  "./js/settings.js",
+  "./js/charts.js",
+  "./js/forms.js",
   "./app.js",
   "./manifest.webmanifest",
   "./icons/icon-192.png",
@@ -58,7 +72,8 @@ self.addEventListener("fetch", (event) => {
           }
           return response;
         })
-        .catch(() => caches.match(request))
+        // Offline: the precached copy has no ?v= (the cache holds only this version's files).
+        .catch(() => caches.match(request, { ignoreSearch: true }))
     );
     return;
   }
