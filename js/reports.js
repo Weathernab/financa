@@ -502,6 +502,10 @@ function analyticsView() {
     <div class="card"><div class="card-header"><h3>Stroški po kategorijah</h3><span class="pill">podrobno</span></div><div class="card-body">${bars(analyticsExpenseEntries(focusMonth, focusYear, "category"))}</div></div>
     <div class="card"><div class="card-header"><h3>Struktura stroškov</h3><span class="pill">${latestCompleted ? monthLabel(focusMonth, focusYear) : "ni zaključenih mesecev"}</span></div><div class="card-body">${donutChart(structure)}</div></div>
   </section>
+  <section class="card" style="margin-top:14px">
+    <div class="card-header"><div><h3>Podkategorije</h3><p>Kam gre denar znotraj kategorije, npr. pri avtu gorivo, parkiranje in servis.</p></div></div>
+    <div class="card-body">${subcategoryBreakdownHtml()}</div>
+  </section>
   <section class="card savings-goal-card" style="margin-top:14px">
     <div class="card-header"><div><h3>Cilj varčevanja</h3><p>Koliko rednih prihodkov privarčuješ in kaj bi zaprlo razliko do cilja.</p></div></div>
     <div class="card-body">${savingsGoalHtml()}</div>
@@ -657,6 +661,74 @@ function analyticsExpenseGroupEntries(month, year) {
 
 function analyticsExpenseCategoryTotal(month, year, category) {
   return Number(analyticsExpenseEntries(month, year, "category").find(([name]) => name === category)?.[1] || 0);
+}
+
+// Expenses of the given months as analytics counts them (paid-back parts taken off), with their month.
+function periodExpenses(months) {
+  const allocations = reimbursementAllocations();
+  return months.flatMap(([month, year]) => reportingExpenses(month, year, allocations).map((item) => ({ item, month, year })));
+}
+
+const NO_SUBCATEGORY = "brez podkategorije";
+
+function paymentCountLabel(count) {
+  const n = count % 100;
+  return `${count} ${n === 1 ? "plačilo" : n === 2 ? "plačili" : n === 3 || n === 4 ? "plačila" : "plačil"}`;
+}
+
+// A payback without a chosen bill (or more than its bill): it lowers the category, not one subcategory.
+const PAYBACKS_LINE = "vračila brez izbranega stroška";
+
+function periodLabel(count) {
+  if (count === 1) return "Zadnji zaključeni mesec";
+  if (count === 2) return "Zadnja 2 zaključena meseca";
+  return `Zadnji ${count} zaključeni meseci`;
+}
+
+// Where a category's money goes: per subcategory the last month, the monthly average over the
+// months and the payments (newest first); paybacks without a bill apart. Taken from the entries,
+// also in closed months. Payments paid back in full are left out.
+function subcategoryBreakdown(category, months = completedActivityMonths(3), entries = periodExpenses(months)) {
+  const [lastMonth, lastYear] = months[months.length - 1] || [];
+  const rows = new Map();
+  const paybacks = { name: PAYBACKS_LINE, total: 0, latest: 0, items: [] };
+  for (const { item, month, year } of entries) {
+    const amount = Number(item.amount || 0);
+    if (item.category !== category || Math.abs(amount) < 0.005) continue;
+    const name = item.subcategory || NO_SUBCATEGORY;
+    const row = item.reimbursementOffset ? paybacks : rows.get(name) || { name, total: 0, latest: 0, items: [] };
+    row.total += amount;
+    if (month === lastMonth && year === lastYear) row.latest += amount;
+    row.items.push(item);
+    if (!item.reimbursementOffset) rows.set(name, row);
+  }
+  const finish = (row) => ({ ...row, average: row.total / months.length, items: row.items.sort((a, b) => String(b.date).localeCompare(String(a.date))) });
+  const list = [...rows.values()].map(finish).sort((a, b) => b.total - a.total);
+  return { months, rows: list, total: list.reduce((sum, row) => sum + row.total, 0), paybacks: finish(paybacks) };
+}
+
+function subcategoryBreakdownHtml(months = completedActivityMonths(3)) {
+  if (!months.length) return `<div class="empty">Razčlenitev bo na voljo po prvem zaključenem mesecu.</div>`;
+  const entries = periodExpenses(months);
+  const totals = new Map();
+  for (const { item } of entries) if (item.category) totals.set(item.category, (totals.get(item.category) || 0) + Number(item.amount || 0));
+  const choices = [...totals].filter(([, value]) => value >= 0.005).sort((a, b) => b[1] - a[1]).map(([category]) => category);
+  if (!choices.length) return `<div class="empty">V zadnjih zaključenih mesecih ni stroškov.</div>`;
+  const category = choices.includes(filters.analyticsCategory) ? filters.analyticsCategory : choices[0];
+  const { rows, total, paybacks } = subcategoryBreakdown(category, months, entries);
+  const [lastMonth, lastYear] = months[months.length - 1];
+  const share = (value) => (total > 0 ? `${NUMBER.format(value / total * 100)} %` : "");
+  const line = (row, shown) => `<details>
+        <summary><span>${escapeHtml(row.name)} <small>${paymentCountLabel(row.items.length)}</small></span><strong>${money(row.latest)}</strong><strong>${money(row.average)}</strong><span>${shown}</span></summary>
+        <div class="subcategory-payments">${row.items.map((item) => `<div><span>${shortDate(item.date)}</span><span>${escapeHtml(item.name || "")}</span><strong>${money(item.amount)}</strong></div>`).join("")}</div>
+      </details>`;
+  return `<label class="subcategory-pick">Kategorija<select data-filter="analyticsCategory">${choices.map((name) => option(name, category)).join("")}</select></label>
+    <div class="subcategory-list">
+      <div class="subcategory-head"><span>Podkategorija</span><span>${monthLabel(lastMonth, lastYear)}</span><span>Povprečje na mesec</span><span>Delež</span></div>
+      ${rows.map((row) => line(row, share(row.total))).join("")}
+      ${paybacks.items.length ? line(paybacks, "") : ""}
+    </div>
+    <p class="analysis-note">${periodLabel(months.length)}. Klikni podkategorijo za posamezna plačila. Vračila deljenih stroškov so že odšteta.</p>`;
 }
 
 function analyticsRecurringExpenseEntries(month, year) {
