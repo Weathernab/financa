@@ -540,6 +540,12 @@ function excelSerialDate(value) {
 }
 
 function categorizeTransaction(description, type, amount) {
+  // withPAY can be to or from anyone for anything: no rule decides it, the user does.
+  if (isWithPayText(description)) {
+    return amount > 0
+      ? { category: isCategoryHidden(REIMBURSEMENT_CATEGORY) ? "prihodki" : REIMBURSEMENT_CATEGORY, subcategory: "", confidence: "low", source: "withPAY" }
+      : { category: "za pregled", subcategory: "", confidence: "low", source: "withPAY" };
+  }
   const text = normalizeText(`${description} ${type}`);
   const userRule = findUserCategoryRule(text, amount);
   if (userRule) {
@@ -1405,13 +1411,19 @@ function categoryRuleFrom(tx, keyword) {
 }
 
 // Words that say nothing about the shop: a rule on them would catch unrelated payments
-// ("LJUBLJANA" → every shop in Ljubljana, "TRANSFER" → money from people).
+// ("LJUBLJANA" → every shop in Ljubljana, "TRANSFER" → money from people, "PLAČANO" → every withPAY).
 const RULE_IGNORED_WORDS = new Set([
-  "card", "payment", "pos", "revolut", "transaction", "trgovina", "placilo", "nakup", "transfer", "from",
+  "card", "payment", "pos", "revolut", "transaction", "trgovina", "placilo", "nakup", "transfer", "from", "placano", "withpay",
   "ljubljana", "maribor", "celje", "koper", "kranj", "slovenija", "slovenia", "dublin", "ireland",
 ]);
 
+// A withPAY payment (PLAČANO Z #WITHPAY) can go to anyone for anything: it gives no rule and no match.
+function isWithPayText(description) {
+  return normalizeText(description).includes("withpay");
+}
+
 function suggestRuleKeyword(description) {
+  if (isWithPayText(description)) return "";
   const words = normalizeText(description).split(/[^a-z0-9čšžćđ]+/i).filter(Boolean);
   return (words.find((word) => word.length >= 4 && !RULE_IGNORED_WORDS.has(word)) || words.find((word) => !RULE_IGNORED_WORDS.has(word)) || "").toUpperCase();
 }

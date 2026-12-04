@@ -164,8 +164,9 @@ const SUBCATEGORY_ALIASES = {
   najem: "najem vozila",
 };
 
-// Expenses that were filed under an income category, and where they go now (paid volleyball).
-const EXPENSE_FOR_INCOME_CATEGORY = { "povračilo stroškov": { category: "šport", subcategory: "odbojka" } };
+// Expenses that were filed under an income category, and where they go now: they wait for the user
+// (the ones from earlier were withPAY payments, which can be anything).
+const EXPENSE_FOR_INCOME_CATEGORY = { "povračilo stroškov": { category: "za pregled", subcategory: "" } };
 
 // Subcategory names of the expense structure (also older ones): on a category that does not have them,
 // they are what was left from an earlier category.
@@ -187,7 +188,8 @@ function migratedCategory(item, collection = "expenses") {
   const text = item.originalDescription || item.name || item.description || item.keyword || "";
   // Money out under an income category: the shop the rules know for sure, else its listed place.
   // A rule moves only when it is for expenses alone: one for both directions also files paybacks.
-  const expensesOnly = collection !== "categoryRules" || item.appliesTo === "stroški";
+  // A rule on a word that is never used (e.g. PLACANO) stays as it is, for the user to delete.
+  const expensesOnly = collection !== "categoryRules" || (item.appliesTo === "stroški" && !ruleIsIgnored(item));
   const expenseSide = !moneyIn && expensesOnly && EXPENSE_FOR_INCOME_CATEGORY[item.category];
   if (expenseSide) {
     const sure = matchRule(text, SYSTEM_EXPENSE_RULES);
