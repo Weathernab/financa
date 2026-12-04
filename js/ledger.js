@@ -707,22 +707,32 @@ function findExpenseAccount(reference) {
   return key ? (state.accounts || []).find((item) => canonicalAssetKey(item) === key) || null : null;
 }
 
+// The two account names of a transfer row ("Banka → Revolut" or "Banka -> Revolut").
+function transferSides(transfer) {
+  return String(transfer.account || "").split(/→|->/).map((name) => name.trim());
+}
+
 function accountByCanonicalKey(key) {
   return (state.accounts || []).find((account) => canonicalAssetKey(account) === key) || null;
+}
+
+// The one place account balances change: changeBalances([accountId, amount], ...) adds each amount to its
+// account. An empty id is skipped (every record has an id since ensureUniqueRecordIds); an account listed
+// twice takes only the first amount.
+function changeBalances(...changes) {
+  state.accounts = (state.accounts || []).map((account) => {
+    const change = changes.find(([id]) => id && id === account.id);
+    return change ? { ...account, balance: Number(account.balance || 0) + change[1] } : account;
+  });
 }
 
 function restoreExpenseBalance(expense) {
   const impact = Number(expense?.balanceImpact || 0);
   const savingsImpact = Number(expense?.roundUpSavingsImpact || 0);
-  state.accounts = (state.accounts || []).map((account) => {
-    if (expense?.balanceAccountId && impact > 0 && account.id === expense.balanceAccountId) {
-      return { ...account, balance: Number(account.balance || 0) + impact };
-    }
-    if (expense?.roundUpSavingsAccountId && savingsImpact > 0 && account.id === expense.roundUpSavingsAccountId) {
-      return { ...account, balance: Number(account.balance || 0) - savingsImpact };
-    }
-    return account;
-  });
+  changeBalances(
+    [impact > 0 && expense?.balanceAccountId, impact],
+    [savingsImpact > 0 && expense?.roundUpSavingsAccountId, -savingsImpact],
+  );
 }
 
 function applyExpenseBalance(expense) {
@@ -733,13 +743,7 @@ function applyExpenseBalance(expense) {
   if (!account || impact <= 0) {
     return clearExpenseBalanceMeta(expense);
   }
-  state.accounts = state.accounts.map((item) =>
-    item.id === account.id
-      ? { ...item, balance: Number(item.balance || 0) - impact }
-      : roundUp.savingsAccount && item.id === roundUp.savingsAccount.id
-        ? { ...item, balance: Number(item.balance || 0) + roundUp.savingsImpact }
-      : item
-  );
+  changeBalances([account.id, -impact], [roundUp.savingsAccount?.id, roundUp.savingsImpact]);
   return {
     ...expense,
     balanceAccountId: account.id,
@@ -791,11 +795,7 @@ function roundUpSavingsAccount() {
 function restoreIncomeBalance(income) {
   const impact = Number(income?.balanceImpact || 0);
   if (!income?.balanceAccountId || impact <= 0) return;
-  state.accounts = (state.accounts || []).map((account) =>
-    account.id === income.balanceAccountId
-      ? { ...account, balance: Number(account.balance || 0) - impact }
-      : account
-  );
+  changeBalances([income.balanceAccountId, -impact]);
 }
 
 function relinkOrphanedAccountReferences() {
@@ -840,7 +840,7 @@ function relinkOrphanedAccountReferences() {
   state.transactions = (state.transactions || []).map((tx) => {
     if (!tx.transferManaged) return tx;
     let row = tx;
-    const [fromName, toName] = String(tx.account || "").split(/→|->/).map((part) => part.trim());
+    const [fromName, toName] = transferSides(tx);
     if (row.fromAccountId && !validIds.has(row.fromAccountId)) {
       const account = findExpenseAccount(fromName);
       if (account) {
@@ -903,76 +903,51 @@ function applyIncomeBalance(income, previousAccountId = "") {
   if (!account || impact <= 0) {
     return { ...income, balanceAccountId: "", balanceImpact: 0 };
   }
-  state.accounts = state.accounts.map((item) =>
-    item.id === account.id
-      ? { ...item, balance: Number(item.balance || 0) + impact }
-      : item
-  );
+  changeBalances([account.id, impact]);
   return { ...income, balanceAccountId: account.id, balanceImpact: impact };
 }
 
-function syncExpenseTransaction(expense) {
-  const existing = (state.transactions || []).find((item) =>
-    item.id === expense.linkedTransactionId || item.linkedExpenseId === expense.id
-  );
-  if (!isPrimaryPaymentAccountReference(expense.account)) {
+// The transaction row an expense or income has in the transaction list, if any.
+function linkedLedgerTransaction(entry, isIncome) {
+  const linkKey = isIncome ? "linkedIncomeId" : "linkedExpenseId";
+  return (state.transactions || []).find((item) => item.id === entry.linkedTransactionId || item[linkKey] === entry.id);
+}
+
+// Adds or updates the transaction row of an expense or income booked on a payment account and removes
+// it for any other account. Returns the transaction id ("" when there is none).
+function syncLedgerTransaction(entry, isIncome) {
+  const existing = linkedLedgerTransaction(entry, isIncome);
+  if (!isPrimaryPaymentAccountReference(entry.account || (isIncome ? entry.source : ""))) {
     if (existing) removeRecordById("transactions", existing.id);
-    return { ...expense, linkedTransactionId: "" };
+    return "";
   }
   const transaction = {
     ...(existing || {}),
     id: existing?.id || crypto.randomUUID(),
-    date: expense.date,
-    description: expense.name,
-    amount: -Math.abs(Number(expense.amount || 0)),
-    currency: expense.currency || "EUR",
-    category: expense.category,
-    subcategory: expense.subcategory || "",
-    account: expense.account || "",
-    type: "strošek",
+    date: entry.date,
+    description: entry.name,
+    amount: (isIncome ? 1 : -1) * Math.abs(Number(entry.amount || 0)),
+    currency: entry.currency || "EUR",
+    category: entry.category,
+    subcategory: entry.subcategory || "",
+    account: entry.account || (isIncome ? entry.source : "") || "",
+    type: isIncome ? "prihodek" : "strošek",
     status: "pripravljeno",
-    source: expense.importSource || "ročno",
-    confidence: expense.importConfidence || "manual",
-    linkedExpenseId: expense.id,
-    note: expense.note || "",
+    source: entry.importSource || (isIncome ? existing?.source : "") || "ročno",
+    confidence: entry.importConfidence || "manual",
+    [isIncome ? "linkedIncomeId" : "linkedExpenseId"]: entry.id,
+    note: entry.note || "",
   };
-  if (existing) {
-    replaceRecordById("transactions", transaction.id, transaction);
-  } else {
-    state.transactions = [transaction, ...(state.transactions || [])];
-  }
-  return { ...expense, linkedTransactionId: transaction.id };
+  replaceOrInsertRecord("transactions", transaction);
+  return transaction.id;
+}
+
+function syncExpenseTransaction(expense) {
+  return { ...expense, linkedTransactionId: syncLedgerTransaction(expense, false) };
 }
 
 function syncIncomeTransaction(income) {
-  const existing = (state.transactions || []).find((item) =>
-    item.id === income.linkedTransactionId || item.linkedIncomeId === income.id
-  );
-  if (!isPrimaryPaymentAccountReference(income.account || income.source)) {
-    if (existing) removeRecordById("transactions", existing.id);
-    const linkedIncome = { ...income, linkedTransactionId: "" };
-    replaceRecordById("incomes", linkedIncome.id, linkedIncome);
-    return linkedIncome;
-  }
-  const transaction = {
-    ...(existing || {}),
-    id: existing?.id || crypto.randomUUID(),
-    date: income.date,
-    description: income.name,
-    amount: Math.abs(Number(income.amount || 0)),
-    currency: income.currency || "EUR",
-    category: income.category,
-    subcategory: income.subcategory || "",
-    account: income.account || income.source || "",
-    type: "prihodek",
-    status: "pripravljeno",
-    source: income.importSource || existing?.source || "ročno",
-    confidence: income.importConfidence || "manual",
-    linkedIncomeId: income.id,
-    note: income.note || "",
-  };
-  replaceOrInsertRecord("transactions", transaction);
-  const linkedIncome = { ...income, linkedTransactionId: transaction.id };
+  const linkedIncome = { ...income, linkedTransactionId: syncLedgerTransaction(income, true) };
   replaceRecordById("incomes", linkedIncome.id, linkedIncome);
   return linkedIncome;
 }
@@ -1104,12 +1079,8 @@ function deleteExpenseRecord(id, removeTransaction = false) {
   state.incomes = (state.incomes || []).map((income) => (income.reimbursedExpenseId === id
     ? { ...income, reimbursedExpenseId: "", reimbursementCategory: income.reimbursementCategory || expense.category || "drugo" }
     : income));
-  if (removeTransaction) {
-    const linked = (state.transactions || []).find((item) =>
-      item.id === expense.linkedTransactionId || item.linkedExpenseId === id
-    );
-    if (linked) removeRecordById("transactions", linked.id);
-  }
+  const linked = removeTransaction && linkedLedgerTransaction(expense, false);
+  if (linked) removeRecordById("transactions", linked.id);
 }
 
 function deleteIncomeRecord(id, removeTransaction = false) {
@@ -1117,22 +1088,14 @@ function deleteIncomeRecord(id, removeTransaction = false) {
   if (!income) return;
   restoreIncomeBalance(income);
   removeRecordById("incomes", id);
-  if (removeTransaction) {
-    const linked = (state.transactions || []).find((item) =>
-      item.id === income.linkedTransactionId || item.linkedIncomeId === id
-    );
-    if (linked) removeRecordById("transactions", linked.id);
-  }
+  const linked = removeTransaction && linkedLedgerTransaction(income, true);
+  if (linked) removeRecordById("transactions", linked.id);
 }
 
 function restoreTransferBalance(transfer) {
   const amount = Math.abs(Number(transfer?.balanceImpact || transfer?.amount || 0));
   if (!transfer?.fromAccountId || !transfer?.toAccountId || amount <= 0) return;
-  state.accounts = (state.accounts || []).map((account) => {
-    if (account.id === transfer.fromAccountId) return { ...account, balance: Number(account.balance || 0) + amount };
-    if (account.id === transfer.toAccountId) return { ...account, balance: Number(account.balance || 0) - amount };
-    return account;
-  });
+  changeBalances([transfer.fromAccountId, amount], [transfer.toAccountId, -amount]);
 }
 
 function upsertTransfer(clean) {
@@ -1175,11 +1138,7 @@ function upsertTransfer(clean) {
     linkedExpenseId: "",
   };
   replaceOrInsertRecord("transactions", transfer);
-  state.accounts = state.accounts.map((account) => {
-    if (account.id === fromAccount.id) return { ...account, balance: Number(account.balance || 0) - amount };
-    if (account.id === toAccount.id) return { ...account, balance: Number(account.balance || 0) + amount };
-    return account;
-  });
+  changeBalances([fromAccount.id, -amount], [toAccount.id, amount]);
   return true;
 }
 

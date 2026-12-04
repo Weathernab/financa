@@ -1,7 +1,7 @@
 // Start-up: version, shared state, event bindings.
 "use strict";
 
-const APP_VERSION = "128";
+const APP_VERSION = "129";
 
 // Shared state. profiles, currentProfile, state, backendConfig, active and sessionCredentialHash are set in startApp.
 let profiles;

@@ -306,7 +306,7 @@ function storedLookalikes(transactions, fileKeys, usedRecords) {
       let score = 0;
       let otherAccount = false;
       if (item.transferManaged) {
-        const sides = String(record.account).split(/→|->/).map((name) => normalizeText(name.trim()));
+        const sides = transferSides(record).map(normalizeText);
         const here = sides.length === 2 && sides[sign > 0 ? 1 : 0] === account && !sides.includes(savingsName);
         if (here && readsAsTransfer(tx)) score = 2;
       } else if (record.sign === sign) {
@@ -405,7 +405,7 @@ function pairPocketRows() {
     if (row.savings || importDraft.transactions?.[row.index]?.manualChanged) return false;
     const source = importDraft.rows[row.index];
     const text = normalizeText(`${readMapped(source, "description") || ""} ${readMapped(source, "reference") || ""}`);
-    return /(savings|vault|pocket|varcevanj)/.test(text);
+    return SAVINGS_TEXT.test(text);
   });
   const savingsRows = [
     ...rows.filter((row) => row.savings).map((row) => ({ id: `r${row.index}`, ...row })),
@@ -451,7 +451,7 @@ function storedPocketTransfer(tx, used) {
     && !used.has(item.id)
     && item.date === tx.date
     && amountCents(item.amount || item.balanceImpact) === cents
-    && String(item.account || "").split(/→|->/).map((name) => normalizeText(name.trim())).includes(savings)
+    && transferSides(item).map(normalizeText).includes(savings)
     && transferAccountDirectionMatches(tx, item));
   if (!match) return "";
   used.add(match.id);
@@ -685,44 +685,15 @@ function isWithSaveTransfer(tx) {
 
 function importedSavingsTransfer(tx, sourceLabel, importId) {
   if (!isWithSaveTransfer(tx) || Number(tx.amount || 0) >= 0) return null;
-  const fromAccount = findExpenseAccount(tx.account) || (state.accounts || []).find((account) => canonicalAssetKey(account) === "banka");
-  const toAccount = roundUpSavingsAccount();
-  const amount = Math.abs(Number(tx.amount || 0));
-  if (!fromAccount || !toAccount || fromAccount.id === toAccount.id || amount <= 0) return null;
-  const transfer = {
-    id: crypto.randomUUID(),
-    date: tx.date,
-    description: tx.description || `withSAVE: ${fromAccount.name} → ${toAccount.name}`,
-    amount,
-    currency: tx.currency || "EUR",
-    category: "interni transfer",
-    subcategory: "withSAVE",
-    account: `${fromAccount.name} → ${toAccount.name}`,
-    type: "interni transfer",
-    status: "interni transfer",
-    source: sourceLabel,
-    confidence: "high",
-    importId,
-    fileName: importDraft.fileName,
-    originalDescription: tx.description,
-    note: "Samodejni prenos z bančnega računa na varčevalni račun.",
-    fromAccountId: fromAccount.id,
-    toAccountId: toAccount.id,
-    balanceImpact: amount,
-    transferManaged: true,
-    linkedIncomeId: "",
-    linkedExpenseId: "",
-  };
-  state.accounts = (state.accounts || []).map((account) => {
-    if (account.id === fromAccount.id) return { ...account, balance: Number(account.balance || 0) - amount };
-    if (account.id === toAccount.id) return { ...account, balance: Number(account.balance || 0) + amount };
-    return account;
-  });
-  return transfer;
+  const fromAccount = findExpenseAccount(tx.account) || accountByCanonicalKey("banka");
+  return importedManagedTransfer(tx, sourceLabel, importId, fromAccount, roundUpSavingsAccount(), "withSAVE",
+    "Samodejni prenos z bančnega računa na varčevalni račun.", { label: "withSAVE", arrow: "→" });
 }
 
 const REVOLUT_SAVINGS_KEY = "revolut_varcevanje";
 const REVOLUT_SAVINGS_NAME = "Revolut varčevanje";
+// Words of a savings transfer's text (vault, pocket, savings account).
+const SAVINGS_TEXT = /(savings|vault|pocket|varcevanj)/;
 
 // Revolut exports savings ("Deposit", vaults, pockets) in the same CSV as the main account ("Current").
 function isSavingsProduct(product) {
@@ -735,7 +706,7 @@ function revolutSavingsAccount() {
 
 function isPocketTransfer(tx) {
   if (!normalizeText(tx.kind).includes("transfer")) return false;
-  return isSavingsProduct(tx.product) || /(savings|vault|pocket|varcevanj)/.test(normalizeText(tx.description));
+  return isSavingsProduct(tx.product) || SAVINGS_TEXT.test(normalizeText(tx.description));
 }
 
 function isInterestText(text) {
@@ -760,18 +731,19 @@ function isBankToRevolutTransfer(tx) {
   return revolutSide && (topUp || bankTransfer);
 }
 
-function importedManagedTransfer(tx, sourceLabel, importId, fromAccount, toAccount, subcategory, note) {
+// A transfer between two own accounts made from a statement row, with its balance effect.
+function importedManagedTransfer(tx, sourceLabel, importId, fromAccount, toAccount, subcategory, note, { label = "Prenos", arrow = "->" } = {}) {
   const amount = Math.abs(Number(tx.amount || 0));
   if (!fromAccount || !toAccount || fromAccount.id === toAccount.id || amount <= 0) return null;
   const transfer = {
     id: crypto.randomUUID(),
     date: tx.date,
-    description: tx.description || `Prenos: ${fromAccount.name} -> ${toAccount.name}`,
+    description: tx.description || `${label}: ${fromAccount.name} ${arrow} ${toAccount.name}`,
     amount,
     currency: tx.currency || "EUR",
     category: "interni transfer",
     subcategory,
-    account: `${fromAccount.name} -> ${toAccount.name}`,
+    account: `${fromAccount.name} ${arrow} ${toAccount.name}`,
     type: "interni transfer",
     status: "interni transfer",
     source: sourceLabel,
@@ -787,11 +759,18 @@ function importedManagedTransfer(tx, sourceLabel, importId, fromAccount, toAccou
     linkedIncomeId: "",
     linkedExpenseId: "",
   };
-  state.accounts = (state.accounts || []).map((account) => {
-    if (account.id === fromAccount.id) return { ...account, balance: Number(account.balance || 0) - amount };
-    if (account.id === toAccount.id) return { ...account, balance: Number(account.balance || 0) + amount };
-    return account;
-  });
+  changeBalances([fromAccount.id, -amount], [toAccount.id, amount]);
+  return transfer;
+}
+
+// A move between Revolut and its savings account (one row of the pair makes it).
+function importedPocketTransfer(tx, sourceLabel, importId, savingsAccount) {
+  const revolut = accountByCanonicalKey("revolut");
+  const toSavings = isSavingsProduct(tx.product) ? tx.amount > 0 : tx.amount < 0;
+  const transfer = importedManagedTransfer(tx, sourceLabel, importId,
+    toSavings ? revolut : savingsAccount, toSavings ? savingsAccount : revolut,
+    "Revolut ↔ varčevanje", "Prenos med Revolut računom in varčevanjem.");
+  if (transfer) transfer.importKey = transactionKey(tx);
   return transfer;
 }
 
@@ -858,7 +837,7 @@ function accountMatchesReference(account, reference) {
 // Money in must land on the transfer's target account, money out must leave its source account:
 // a Revolut card payment of 88 is not the bank -> Revolut top-up of 88 on the same day.
 function transferSideAccount(transfer, side) {
-  const names = String(transfer.account || "").split(/→|->/).map((part) => part.trim());
+  const names = transferSides(transfer);
   const name = names.length === 2 ? (side === "from" ? names[0] : names[1]) : "";
   const byId = (state.accounts || []).find((account) => account.id === transfer[`${side}AccountId`]);
   if (byId && (!name || normalizeText(byId.name) === normalizeText(name))) return byId;
@@ -1041,9 +1020,7 @@ function ensureRevolutSavingsAccount() {
 function restoreBalanceAdjustment(adjustment) {
   const impact = Number(adjustment?.balanceImpact || 0);
   if (!adjustment?.adjustmentAccountId || !impact) return;
-  state.accounts = (state.accounts || []).map((account) =>
-    account.id === adjustment.adjustmentAccountId ? { ...account, balance: Number(account.balance || 0) - impact } : account
-  );
+  changeBalances([adjustment.adjustmentAccountId, -impact]);
 }
 
 // Records of the statement's last day on this account that the statement does not hold and that came
@@ -1114,10 +1091,7 @@ function restoreCoveredAdjustments(adjustments, positions = []) {
     .map((adjustment, index) => ({ adjustment, at: positions[index] ?? 0 }))
     .sort((a, b) => a.at - b.at)
     .forEach(({ adjustment, at }) => {
-      const impact = Number(adjustment.balanceImpact || 0);
-      state.accounts = (state.accounts || []).map((account) =>
-        account.id === adjustment.adjustmentAccountId ? { ...account, balance: Number(account.balance || 0) + impact } : account
-      );
+      changeBalances([adjustment.adjustmentAccountId, Number(adjustment.balanceImpact || 0)]);
       list.splice(Math.min(at, list.length), 0, adjustment);
     });
   state.transactions = list;
@@ -1140,7 +1114,7 @@ function reconcileWithStatement(balances, sourceLabel, importId) {
       later: laterRecords.map((row) => `${row.originalDescription || row.name || row.description} ${money(Math.abs(Number(row.amount || 0)))}`),
     });
     if (Math.abs(difference) < 0.01) continue;
-    state.accounts = state.accounts.map((row) => (row.id === account.id ? { ...row, balance: Number(row.balance || 0) + difference } : row));
+    changeBalances([account.id, difference]);
     adjustments.push({
       id: crypto.randomUUID(),
       date: item.date,
@@ -1219,46 +1193,15 @@ function confirmImportDraft() {
       const removed = removeImportedByKey(tx.replacesStored.key, tx.replacesStored.stamp);
       if (removed) removedReleased.push(removed);
     }
-    if (tx.pocket === "create") {
-      const revolut = accountByCanonicalKey("revolut");
-      const toSavings = isSavingsProduct(tx.product) ? tx.amount > 0 : tx.amount < 0;
-      const pocketTransfer = importedManagedTransfer(
-        tx, sourceLabel, importId,
-        toSavings ? revolut : savings.account,
-        toSavings ? savings.account : revolut,
-        "Revolut ↔ varčevanje",
-        "Prenos med Revolut računom in varčevanjem."
-      );
-      if (pocketTransfer) {
-        pocketTransfer.importKey = transactionKey(tx);
-        transactionRows.push(pocketTransfer);
-        skippedTransfers++;
-        continue;
-      }
-    }
-    if (tx.status === "interni transfer" && isWithSaveTransfer(tx)) {
-      const savingsTransfer = importedSavingsTransfer(tx, sourceLabel, importId);
-      if (savingsTransfer) {
-        transactionRows.push(savingsTransfer);
-        skippedTransfers++;
-        continue;
-      }
-    }
-    if (tx.status === "interni transfer" && isBankToRevolutTransfer(tx)) {
-      const revolutTransfer = importedRevolutTransfer(tx, sourceLabel, importId);
-      if (revolutTransfer) {
-        transactionRows.push(revolutTransfer);
-        skippedTransfers++;
-        continue;
-      }
-    }
-    if (tx.status === "interni transfer" && isCashWithdrawalTransfer(tx)) {
-      const cashTransfer = importedCashWithdrawalTransfer(tx, sourceLabel, importId);
-      if (cashTransfer) {
-        transactionRows.push(cashTransfer);
-        skippedTransfers++;
-        continue;
-      }
+    // A move between own accounts becomes a transfer with both balances (each maker checks its own kind).
+    const ownTransfer = (tx.pocket === "create" && importedPocketTransfer(tx, sourceLabel, importId, savings.account))
+      || (tx.status === "interni transfer" && (importedSavingsTransfer(tx, sourceLabel, importId)
+        || importedRevolutTransfer(tx, sourceLabel, importId)
+        || importedCashWithdrawalTransfer(tx, sourceLabel, importId)));
+    if (ownTransfer) {
+      transactionRows.push(ownTransfer);
+      skippedTransfers++;
+      continue;
     }
     const transactionRow = {
       id: crypto.randomUUID(),
@@ -1409,14 +1352,7 @@ function rememberSelectedRules(transactions) {
   const existing = new Set((state.categoryRules || []).map((rule) => normalizeText(rule.keyword)));
   const additions = transactions
     .filter((tx) => tx.rememberRule && tx.manualChanged && tx.category && tx.category !== "za pregled")
-    .map((tx) => ({
-      id: crypto.randomUUID(),
-      keyword: suggestRuleKeyword(tx.description),
-      category: tx.category,
-      subcategory: tx.subcategory || "",
-      appliesTo: tx.amount < 0 ? "stroški" : "prihodki",
-      createdAt: new Date().toISOString().slice(0, 10),
-    }))
+    .map((tx) => categoryRuleFrom(tx, suggestRuleKeyword(tx.description)))
     .filter((rule) => rule.keyword && !existing.has(normalizeText(rule.keyword)));
   state.categoryRules = [...additions, ...(state.categoryRules || [])];
 }
@@ -1428,16 +1364,21 @@ function rememberRuleFromTransaction(id) {
   if (!keyword) return;
   const exists = (state.categoryRules || []).some((rule) => normalizeText(rule.keyword) === normalizeText(keyword));
   if (exists || !confirm(`Shranim pravilo "${keyword}" → "${tx.category}"?`)) return;
-  state.categoryRules = [{
+  state.categoryRules = [categoryRuleFrom(tx, keyword), ...(state.categoryRules || [])];
+  save();
+  render();
+}
+
+// A learned rule: payments with this word get the transaction's category.
+function categoryRuleFrom(tx, keyword) {
+  return {
     id: crypto.randomUUID(),
     keyword,
     category: tx.category,
     subcategory: tx.subcategory || "",
     appliesTo: Number(tx.amount) < 0 ? "stroški" : "prihodki",
     createdAt: new Date().toISOString().slice(0, 10),
-  }, ...(state.categoryRules || [])];
-  save();
-  render();
+  };
 }
 
 // Words that say nothing about the shop: a rule on them would catch unrelated payments
