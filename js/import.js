@@ -569,66 +569,7 @@ function categorizeTransaction(description, type, amount) {
     rule("prihodki", "drugo", "low", "payment", "nakazilo"),
   ]) : null;
   if (incomeRule) return incomeRule;
-  const systemRules = [
-    rule("investicije", "broker", "medium", "ibkr", "interactive brokers", "trading 212", "trade republic", "revolut trading", "broker", "investment"),
-    rule("investicije", "crypto", "medium", "binance", "coinbase", "kraken", "crypto"),
-    rule("investicije", "ETF", "medium", "etf", "vwce", "stock", "delnice", "dividend", "dividende"),
-    rule("davki", "dohodnina", "high", "furs", "finančna uprava", "dohodnina", "davek", "davki", "edavki", "durs"),
-    rule("davki", "kapitalski dobički", "high", "kapitalski dobiček"),
-    rule("davki", "prispevki", "high", "prispevki"),
-    rule("davki", "globe", "high", "globa", "kazen"),
-    rule("davki", "upravne takse", "high", "upravna taksa"),
-    rule("gorivo", "bencinski servis", "high", "petrol", "omv", "shell", "mol", "ina", "eni", "agip", "tifon", "q max", "bs", "bencinski servis", "gas station", "service station", "fuel", "diesel", "petrol station"),
-    rule("hrana", "živila", "high", "spar", "interspar", "mercator", "lidl", "hofer", "plodine", "konzum", "kaufland", "eurospin", "tuš", "tus", "e.leclerc", "leclerc", "jager", "fama", "mlinotest", "pekarna", "bakery", "market", "supermarket", "grocery", "živila", "zivila", "mesnica", "ribarnica"),
-    rule("študij", "šolnina in fakulteta", "high", "fakulteta", "fakultet", "univerza", "university", "faculty", "šolnina", "solnina", "tuition", "vpisnina", "kotizacija", "študij", "studij"),
-    rule("študij", "gradivo in tečaji", "high", "učbenik", "ucbenik", "skripta", "skripte", "coursera", "udemy", "edx"),
-    rule("kozmetika", "drogerija", "high", "drogerie", "drogerija", "muller", "douglas", "sephora", "notino", "lush", "rossmann", "parfumerija", "parfumeri", "cosmetics", "kozmetika", "kozmeticn"),
-    rule("kozmetika", "storitve", "high", "frizer", "frizerski", "barber", "manikura", "pedikura", "beauty salon", "kozmeticni salon"),
-    rule("restavracije/kava", "gostinstvo", "high", "mcdonald", "burger king", "kfc", "subway", "wolt", "glovo", "ehrana", "bolt food", "restaurant", "restavracija", "gostilna", "pizzeria", "pizzerija", "kebab", "sushi", "grill", "fast food", "slaščičarna", "okrepčevalnica"),
-    rule("restavracije/kava", "gostinstvo", "medium", "bar", "cafe", "café", "coffee", "kavarna", "bistro", "pub"),
-    rule("stanovanje", "najemnina", "high", "najemnina", "rent"),
-    rule("stanovanje", "stroški", "high", "upravnik", "spl", "domplan", "komunala", "snaga", "voka"),
-    rule("stanovanje", "elektrika", "high", "elektro", "ece", "gen-i", "petrol elektrika", "energetika"),
-    rule("stanovanje", "voda", "high", "vodovod", "kanalizacija"),
-    rule("stanovanje", "internet", "medium", "internet", "telemach", "telekom", "t-2", "a1"),
-    rule("stanovanje", "oprema doma", "medium", "ikea", "jysk", "harvey norman", "lesnina", "home", "furniture", "pohištvo"),
-    rule("stanovanje", "vzdrževanje", "medium", "merkur", "bauhaus", "obi"),
-    rule("avto", "servis", "medium", "avtoservis", "servis", "vulkanizer", "gume", "pnevmatike", "tyre", "tires", "mehanik", "avtodeli", "autodoc", "bartog", "gmt", "euroton", "motoroil", "olje", "filter", "battery", "akumulator"),
-    rule("avto", "parkiranje", "high", "parking", "parkirišče", "easypark", "parkme", "urbana", "parkomat", "garage"),
-    rule("avto", "cestnina", "high", "dars", "vinjeta", "toll", "cestnina"),
-    rule("avto", "pranje", "high", "avtopralnica", "car wash", "pranje vozila"),
-    rule("zavarovanja", "zavarovanje", "high", "triglav", "generali", "sava", "vzajemna", "adriatic slovenica", "grawe", "allianz", "wiener", "zavarovalnica", "insurance", "premija"),
-    rule("naročnine", "telefon", "high", "telekom", "a1", "telemach", "t-2", "bob", "hot", "mobilna naročnina", "phone bill"),
-    rule("naročnine", "streaming", "high", "netflix", "spotify", "youtube", "disney", "hbo", "max", "amazon prime", "apple", "icloud", "google", "chatgpt", "openai"),
-    rule("naročnine", "software", "high", "microsoft", "adobe", "canva", "notion", "dropbox", "google workspace", "github", "cursor", "figma", "clickup"),
-    rule("šport", "golf", "high", "golf", "cubo", "arboretum golf"),
-    rule("šport", "tenis", "high", "tenis", "tennis"),
-    rule("šport", "fitnes", "high", "fitnes", "fitness", "gym", "vadba"),
-    rule("šport", "oprema", "medium", "šport", "sport", "decathlon", "hervis", "intersport", "extreme vital", "elan", "ski", "smučanje", "smuči", "karta", "članarina", "klub"),
-    rule("zdravje", "lekarna", "high", "lekarna", "pharmacy", "apoteka"),
-    rule("zdravje", "zdravnik", "high", "zdravnik", "ambulanta", "zdravstveni dom", "specialist", "medical", "clinic"),
-    rule("zdravje", "zobozdravnik", "high", "zobozdravnik", "dentist", "dental"),
-    rule("zdravje", "pregledi", "medium", "optika", "okulist"),
-    rule("oblačila", "oblačila", "high", "zara", "h&m", "reserved", "about you", "zalando", "bestsecret", "peek & cloppenburg", "primark", "mango", "bershka", "pull&bear", "stradivarius", "clothing", "fashion"),
-    rule("oblačila", "obutev", "high", "mass", "humanic", "deichmann", "nike", "adidas", "foot locker", "shoes", "obutev"),
-    rule("potovanja", "nastanitev", "high", "booking", "airbnb", "hotel", "hostel", "apartment", "apartma"),
-    rule("potovanja", "letalske karte", "high", "ryanair", "wizz air", "easyjet", "lufthansa", "turkish airlines", "austrian"),
-    rule("potovanja", "prevoz", "medium", "flixbus", "goopti", "uber", "bolt", "taxi", "airport", "letališče"),
-    rule("potovanja", "agencija", "medium", "collegium", "kompas", "turistična agencija", "travel"),
-    rule("orodje/oprema", "orodje", "medium", "hilti", "makita", "dewalt", "bosch", "milwaukee", "metabo", "unior", "stihl", "husqvarna", "tool", "tools", "orodje", "vijaki", "svedri", "brusilka", "bormašina", "vrtalnik"),
-    rule("orodje/oprema", "gradbeni material", "medium", "topdom", "m tehnika", "gradbeni material", "beton", "cement", "siporeks", "ytong"),
-    rule("orodje/oprema", "zaščitna oprema", "medium", "zaščitna oprema", "rokavice"),
-    rule("spletni nakupi", "za pregled", "medium", "amazon", "aliexpress", "ebay", "temu", "shein", "mimovrste", "big bang", "shoppster", "mall", "online purchase", "web shop", "spletna trgovina"),
-    rule("bančni stroški", "provizija", "high", "fee", "commission", "provizija", "exchange fee", "card fee", "revolut fee", "bank charge"),
-    rule("bančni stroški", "menjava valute", "high", "currency exchange"),
-    rule("bančni stroški", "naročnina", "medium", "subscription fee"),
-    rule("darila", "darila drugim", "medium", "darilo", "gift", "cvetličarna", "flowers", "birthday", "rojstni dan", "bon", "voucher"),
-    rule("prosti čas", "kino", "high", "kino", "cinema", "cineplexx", "kolosej"),
-    rule("prosti čas", "dogodki", "medium", "eventim", "mojekarte", "koncert", "festival"),
-    rule("prosti čas", "igre", "medium", "steam", "playstation", "xbox", "nintendo", "game", "gaming"),
-    rule("prosti čas", "zabava", "low", "klub", "party", "bowling", "escape room"),
-  ];
-  const matched = matchRule(text, systemRules);
+  const matched = matchRule(text, SYSTEM_EXPENSE_RULES);
   if (matched) return { category: matched.category, subcategory: matched.subcategory || "", confidence: matched.confidence, source: matched.source };
   const similar = findSimilarCategorizedTransaction(description, amount);
   if (similar) return similar;
@@ -640,6 +581,82 @@ function categorizeTransaction(description, type, amount) {
 
 function rule(category, subcategory, confidence, ...keywords) {
   return { category, subcategory, confidence, keywords, source: "sistemsko pravilo" };
+}
+
+// Expense categories from payment texts; the first rule that matches wins (so specific ones come first).
+const SYSTEM_EXPENSE_RULES = [
+  rule("investicije", "broker", "medium", "ibkr", "interactive brokers", "trading 212", "trade republic", "revolut trading", "broker", "investment"),
+  rule("investicije", "crypto", "medium", "binance", "coinbase", "kraken", "crypto"),
+  rule("investicije", "ETF", "medium", "etf", "vwce", "stock", "delnice", "dividend", "dividende"),
+  rule("davki", "dohodnina", "high", "furs", "finančna uprava", "dohodnina", "davek", "davki", "edavki", "durs"),
+  rule("davki", "kapitalski dobički", "high", "kapitalski dobiček"),
+  rule("davki", "prispevki", "high", "prispevki"),
+  rule("davki", "globe", "high", "globa", "kazen"),
+  rule("davki", "upravne takse", "high", "upravna taksa"),
+  rule("avto", "gorivo", "high", "petrol", "omv", "shell", "mol", "ina", "eni", "agip", "tifon", "q max", "bs", "bencinski servis", "gas station", "service station", "fuel", "diesel", "petrol station"),
+  rule("hrana", "pekarna", "high", "pekarna", "bakery", "mlinotest"),
+  rule("hrana", "živila", "high", "spar", "interspar", "mercator", "lidl", "hofer", "plodine", "konzum", "kaufland", "eurospin", "tuš", "tus", "e.leclerc", "leclerc", "jager", "fama", "market", "supermarket", "grocery", "živila", "zivila", "mesnica", "ribarnica"),
+  rule("študij", "šolnina in fakulteta", "high", "fakulteta", "fakultet", "univerza", "university", "faculty", "šolnina", "solnina", "tuition", "vpisnina", "kotizacija", "študij", "studij"),
+  rule("študij", "gradivo in tečaji", "high", "učbenik", "ucbenik", "skripta", "skripte", "coursera", "udemy", "edx"),
+  rule("nega", "drogerija", "high", "drogerie", "drogerija", "muller", "douglas", "sephora", "notino", "lush", "rossmann", "parfumerija", "parfumeri", "cosmetics", "kozmetika", "kozmeticn"),
+  rule("nega", "frizer", "high", "frizer", "frizerski", "barber", "manikura", "pedikura", "beauty salon", "kozmeticni salon"),
+  rule("restavracije/kava", "dostava", "high", "wolt", "glovo", "ehrana", "bolt food", "uber eats"),
+  rule("restavracije/kava", "restavracija", "high", "mcdonald", "burger king", "kfc", "subway", "restaurant", "restavracija", "gostilna", "pizzeria", "pizzerija", "kebab", "sushi", "grill", "fast food", "slaščičarna", "okrepčevalnica"),
+  rule("restavracije/kava", "kava/bar", "medium", "bar", "cafe", "café", "coffee", "kavarna", "bistro", "pub"),
+  rule("potovanja", "najem vozila", "high", "rent a car", "rent-a-car", "car rental", "sixt", "hertz", "europcar", "avis"),
+  rule("stanovanje", "najemnina", "high", "najemnina", "rent"),
+  rule("stanovanje", "stroški bloka", "high", "upravnik", "spl", "domplan", "komunala", "snaga", "voka"),
+  rule("stanovanje", "elektrika", "high", "elektro", "ece", "gen-i", "petrol elektrika", "energetika"),
+  rule("stanovanje", "voda", "high", "vodovod", "kanalizacija"),
+  rule("stanovanje", "internet", "medium", "internet", "telemach", "telekom", "t-2", "a1"),
+  rule("stanovanje", "oprema doma", "medium", "ikea", "jysk", "harvey norman", "lesnina", "home", "furniture", "pohištvo"),
+  rule("stanovanje", "vzdrževanje", "medium", "merkur", "bauhaus", "obi"),
+  rule("avto", "servis", "medium", "avtoservis", "servis", "vulkanizer", "gume", "pnevmatike", "tyre", "tires", "mehanik", "avtodeli", "autodoc", "bartog", "gmt", "euroton", "motoroil", "olje", "filter", "battery", "akumulator"),
+  rule("avto", "parkiranje", "high", "parking", "parkirišče", "parkirnina", "easypark", "parkme", "urbana", "parkomat", "garage"),
+  rule("avto", "cestnina", "high", "dars", "vinjeta", "toll", "cestnina"),
+  rule("avto", "registracija", "high", "registracija vozila", "tehnični pregled", "tehnicni pregled"),
+  rule("avto", "pranje", "high", "avtopralnica", "car wash", "pranje vozila"),
+  rule("zavarovanja", "", "high", "triglav", "generali", "sava", "vzajemna", "adriatic slovenica", "grawe", "allianz", "wiener", "zavarovalnica", "insurance", "premija"),
+  rule("naročnine", "telefon", "high", "telekom", "a1", "telemach", "t-2", "bob", "hot", "mobilna naročnina", "phone bill"),
+  rule("naročnine", "programi/AI", "high", "chatgpt", "openai", "anthropic", "claude", "microsoft", "adobe", "canva", "notion", "dropbox", "google workspace", "github", "cursor", "figma", "clickup"),
+  rule("naročnine", "streaming", "high", "netflix", "spotify", "youtube", "disney", "hbo", "max", "amazon prime", "apple", "icloud", "google"),
+  rule("naročnine", "domena", "high", "domena", "domain", "godaddy", "namecheap", "hostinger"),
+  rule("šport", "golf", "high", "golf", "cubo", "arboretum golf"),
+  rule("šport", "tenis", "high", "tenis", "tennis"),
+  rule("šport", "fitnes", "high", "fitnes", "fitness", "gym", "vadba"),
+  rule("šport", "smučanje", "medium", "ski", "smučanje", "smuči", "smucanje", "smuci"),
+  rule("šport", "oprema", "medium", "šport", "sport", "decathlon", "hervis", "intersport", "extreme vital", "elan", "karta", "članarina", "klub"),
+  rule("zdravje", "lekarna", "high", "lekarna", "pharmacy", "apoteka"),
+  rule("zdravje", "zdravnik", "high", "zdravnik", "ambulanta", "zdravstveni dom", "specialist", "medical", "clinic"),
+  rule("zdravje", "zobozdravnik", "high", "zobozdravnik", "dentist", "dental"),
+  rule("zdravje", "optika", "medium", "optika", "okulist"),
+  rule("oblačila", "oblačila", "high", "zara", "h&m", "reserved", "about you", "zalando", "bestsecret", "peek & cloppenburg", "primark", "mango", "bershka", "pull&bear", "stradivarius", "clothing", "fashion"),
+  rule("oblačila", "obutev", "high", "mass", "humanic", "deichmann", "nike", "adidas", "foot locker", "shoes", "obutev"),
+  rule("potovanja", "nastanitev", "high", "booking", "airbnb", "hotel", "hostel", "apartment", "apartma"),
+  rule("potovanja", "letalske karte", "high", "ryanair", "wizz air", "easyjet", "lufthansa", "turkish airlines", "austrian"),
+  rule("prevoz", "taksi/Bolt", "medium", "uber", "bolt", "taxi", "taksi"),
+  rule("prevoz", "javni prevoz", "medium", "slovenske zeleznice", "slovenske železnice", "arriva", "nomago", "lpp"),
+  rule("potovanja", "prevoz na potovanju", "medium", "flixbus", "goopti", "airport", "letališče"),
+  rule("potovanja", "", "medium", "collegium", "kompas", "turistična agencija", "travel"),
+  rule("orodje/oprema", "orodje", "medium", "hilti", "makita", "dewalt", "bosch", "milwaukee", "metabo", "unior", "stihl", "husqvarna", "tool", "tools", "orodje", "vijaki", "svedri", "brusilka", "bormašina", "vrtalnik", "zaščitna oprema", "rokavice"),
+  rule("orodje/oprema", "material", "medium", "topdom", "m tehnika", "gradbeni material", "beton", "cement", "siporeks", "ytong"),
+  rule("orodje/oprema", "elektronika", "medium", "big bang", "mimovrste", "elektronika", "electronics"),
+  rule("bančni stroški", "provizija", "high", "fee", "commission", "provizija", "exchange fee", "card fee", "revolut fee", "bank charge"),
+  rule("bančni stroški", "menjava valute", "high", "currency exchange"),
+  rule("bančni stroški", "naročnina", "medium", "subscription fee"),
+  rule("darila", "", "medium", "darilo", "gift", "cvetličarna", "flowers", "birthday", "rojstni dan", "bon", "voucher"),
+  rule("prosti čas", "kino", "high", "kino", "cinema", "cineplexx", "kolosej"),
+  rule("prosti čas", "dogodki", "medium", "eventim", "mojekarte", "koncert", "festival"),
+  rule("prosti čas", "igre", "medium", "steam", "playstation", "xbox", "nintendo", "game", "gaming"),
+  rule("prosti čas", "zabava", "low", "klub", "party", "bowling", "escape room"),
+];
+
+// The subcategory of a record whose category is set by hand: what the rules above say for its text
+// when they point to that category, else the old subcategory if the new category has it.
+function subcategoryForCategory(description, category, previous = "") {
+  const matched = matchRule(description, SYSTEM_EXPENSE_RULES);
+  if (matched?.category === category && matched.subcategory) return matched.subcategory;
+  return subcategoryInCategory(category, previous);
 }
 
 // Short keywords like "ina", "bar" or "mol" must match a whole word, otherwise "Marina" would be fuel.
@@ -663,7 +680,12 @@ function findSimilarCategorizedTransaction(description, amount) {
   const sourceItems = amount < 0 ? state.expenses : state.incomes;
   const found = sourceItems.find((item) => normalizeText(item.originalDescription || item.name || "").includes(normalizeText(token)) && item.category && item.category !== "za pregled");
   if (!found) return null;
-  return { category: found.category, subcategory: found.subcategory || "", confidence: "medium", source: `podobno prejšnji: ${token}` };
+  // A payment filed under a retired category goes where that category went (online shops: to review).
+  const retired = RETIRED_EXPENSE_CATEGORIES[found.category];
+  if (found.category === "spletni nakupi") return null;
+  const category = retired ? retired.category : found.category;
+  const subcategory = retired?.subcategory || (retired ? subcategoryInCategory(category, found.subcategory) : found.subcategory || "");
+  return { category, subcategory, confidence: "medium", source: `podobno prejšnji: ${token}` };
 }
 
 function findUserCategoryRule(text, amount) {

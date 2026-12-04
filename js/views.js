@@ -532,7 +532,7 @@ function reimbursementDialogHtml() {
     choices.unshift({ expense: linked, total, already: reimbursedAmount(linked.id, reimbursementAllocations(payback.id || "")), days: daysBetween(linked.date, payback.date), fits: true });
   }
   const noneChecked = decided && !income.reimbursedExpenseId;
-  const categories = visibleCategories(expenseCategories, income?.reimbursementCategory).filter((category) => !REIMBURSEMENT_IGNORED_EXPENSE_CATEGORIES.has(category));
+  const categories = visibleCategories(withCurrentCategory(expenseCategories, income?.reimbursementCategory), income?.reimbursementCategory).filter((category) => !REIMBURSEMENT_IGNORED_EXPENSE_CATEGORIES.has(category));
   const payer = payerName(payback);
   const usual = [...payerUsualCategories(payer, payback.id || "")].sort((a, b) => b[1] - a[1]).slice(0, 3);
   const choiceHtml = ({ expense, total, already, days, fits, expected }) => `<label class="reimbursement-choice${expense.id === suggestedId ? " suggested" : ""}${fits ? "" : " too-small"}" data-reimbursement-choice="${escapeAttr(normalizeText(`${expense.name} ${expense.category}`))}">

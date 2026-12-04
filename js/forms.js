@@ -46,7 +46,7 @@ function modalHtml() {
       <div class="modal-head"><h3>${escapeHtml(modalTitle())}</h3><button type="button" class="icon-btn" data-action="close">X</button></div>
       <div class="modal-body form-grid">
         <input type="hidden" name="id" value="${current.id || ""}">
-        ${formFields(modal.collection).map(([name, type, label, options]) => fieldHtml(name, type, label, current[name], options)).join("")}
+        ${formFields(modal.collection).map(([name, type, label, options]) => fieldHtml(name, type, label, current[name], options, current)).join("")}
         ${isSimpleMode() && !modal.item && modal.collection === "expenses" ? `<input type="hidden" name="kind" value="variabilen">` : ""}
         ${isSimpleMode() && !modal.item && modal.collection === "incomes" ? `<input type="hidden" name="incomeType" value="reden">` : ""}
         ${modal.collection === "expenses" && !modal.item && !isSimpleMode() ? recurringExpenseOptionHtml(current) : ""}
@@ -65,7 +65,7 @@ function reimbursementFieldsHtml(current) {
   const linked = decided && current.reimbursedExpenseId ? (state.expenses || []).find((item) => item.id === current.reimbursedExpenseId) : null;
   if (linked && !candidates.some((item) => item.id === linked.id)) candidates.unshift(linked);
   const expenseOption = (expense) => `<option value="${escapeAttr(expense.id)}" ${expense.id === selected ? "selected" : ""}>${escapeHtml(expense.date)} · ${escapeHtml(expense.name || "strošek")} · ${money(Math.abs(Number(expense.amount || 0)))}</option>`;
-  const categories = visibleCategories(expenseCategories, current.reimbursementCategory).filter((category) => !REIMBURSEMENT_IGNORED_EXPENSE_CATEGORIES.has(category));
+  const categories = visibleCategories(withCurrentCategory(expenseCategories, current.reimbursementCategory), current.reimbursementCategory).filter((category) => !REIMBURSEMENT_IGNORED_EXPENSE_CATEGORIES.has(category));
   return `<div class="reimbursement-fields full" data-reimbursement-fields ${active ? "" : "hidden"}>
     <p class="settings-note">Vračilo ni prihodek: zmanjša strošek, ki ga pokriva. Stanje na računu se ne spremeni.</p>
     <label>Za kateri strošek?<select name="reimbursedExpenseId" ${active ? "" : "disabled"}>
@@ -268,11 +268,31 @@ function defaults(collection) {
   return defaultsByCollection[collection];
 }
 
-function fieldHtml(name, type, label, value = "", options = []) {
+// A category the list no longer has (older records) stays first in the list.
+function withCurrentCategory(list, current) {
+  return current && !list.includes(current) ? [current, ...list] : list;
+}
+
+// The option that asks for a new subcategory name (handled in bind).
+const ADD_SUBCATEGORY = "__add_subcategory__";
+
+function subcategoryOptionsHtml(category, value = "") {
+  const list = subcategoriesFor(category);
+  const kept = value && !list.includes(value) ? [value] : [];
+  return [`<option value="">${list.length || kept.length ? "brez podkategorije" : "ni podkategorij"}</option>`,
+    ...[...kept, ...list].map((item) => option(item, value)),
+    `<option value="${ADD_SUBCATEGORY}">+ dodaj svojo …</option>`].join("");
+}
+
+function fieldHtml(name, type, label, value = "", options = [], record = {}) {
   const cls = type === "textarea" ? "full" : "";
   const required = ["date", "name", "description", "amount", "account"].includes(name) ? "required" : "";
+  if (type === "subcategory-select") {
+    return `<label class="${cls}">${label}<select name="${name}" data-subcategory-select>${subcategoryOptionsHtml(record.category, value || "")}</select></label>`;
+  }
   if (type === "select") {
-    const shown = name === "category" ? visibleCategories(options, value) : options;
+    // A category the list no longer has (older records) stays shown instead of silently becoming the first one.
+    const shown = name === "category" ? visibleCategories(withCurrentCategory(options, value), value) : options;
     return `<label class="${cls}">${label}<select name="${name}" ${required}>${shown.map((o) => option(o, value)).join("")}</select></label>`;
   }
   if (type === "account-select") {

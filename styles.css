@@ -1858,6 +1858,11 @@ button:disabled {
   line-height: 1.45;
 }
 
+.category-group-grid article span b {
+  color: var(--text);
+  font-weight: 600;
+}
+
 .category-visibility {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

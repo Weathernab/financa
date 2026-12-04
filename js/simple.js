@@ -18,14 +18,13 @@ const SIMPLE_TITLES = {
 const CATEGORY_EMOJI = {
   hrana: "🛒",
   "restavracije/kava": "☕",
-  gorivo: "⛽",
   avto: "🚗",
+  prevoz: "🚕",
   stanovanje: "🏠",
   zavarovanja: "🛡️",
-  telefon: "📱",
   šport: "🏃",
   oblačila: "👕",
-  kozmetika: "💄",
+  nega: "💄",
   študij: "🎓",
   "prosti čas": "🎉",
   naročnine: "📺",
@@ -35,7 +34,6 @@ const CATEGORY_EMOJI = {
   "orodje/oprema": "🔧",
   davki: "🧾",
   gotovina: "💶",
-  "spletni nakupi": "📦",
   "bančni stroški": "🏦",
   drugo: "✨",
   plača: "💼",
@@ -62,7 +60,7 @@ function simpleEntryCategories(kind) {
   }
   const fallbackOrder = kind === "prihodek"
     ? ["plača", "študentsko delo", "prihodki", REIMBURSEMENT_CATEGORY]
-    : ["hrana", "restavracije/kava", "prosti čas", "oblačila", "kozmetika", "gorivo", "darila", "drugo"];
+    : ["hrana", "restavracije/kava", "avto", "prosti čas", "oblačila", "nega", "darila", "drugo"];
   return quickEntryCategories(kind)
     .filter((category) => kind !== "prihodek" || category !== REIMBURSEMENT_CATEGORY || usage.has(category))
     .map((category, index) => ({ category, score: (usage.get(category) || 0) * 100 + (fallbackOrder.includes(category) ? 50 - fallbackOrder.indexOf(category) : -index) }))

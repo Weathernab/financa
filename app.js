@@ -1,7 +1,7 @@
 // Start-up: version, shared state, event bindings.
 "use strict";
 
-const APP_VERSION = "129";
+const APP_VERSION = "130";
 
 // Shared state. profiles, currentProfile, state, backendConfig, active and sessionCredentialHash are set in startApp.
 let profiles;
@@ -248,12 +248,25 @@ function bind() {
     const group = select.form?.querySelector("select[name='categoryGroup']");
     const next = categoryGroupFor(select.value);
     if (group && [...group.options].some((item) => item.value === next)) group.value = next;
+    // Another category's subcategories: the text's usual one for the new category, or the old one if it has it.
+    const subcategory = select.form?.querySelector("[data-subcategory-select]");
+    if (subcategory) {
+      const text = select.form.elements.name?.value || select.form.elements.description?.value || select.form.elements.keyword?.value || "";
+      subcategory.innerHTML = subcategoryOptionsHtml(select.value, subcategoryForCategory(text, select.value, subcategory.value));
+    }
     const reimbursement = select.form?.querySelector("[data-reimbursement-fields]");
     if (reimbursement) {
       const active = select.value === REIMBURSEMENT_CATEGORY;
       reimbursement.hidden = !active;
       reimbursement.querySelectorAll("select").forEach((field) => { field.disabled = !active; });
     }
+  });
+  bindEach("[data-subcategory-select]", "focus", (select) => { select.dataset.previous = select.value; });
+  bindEach("[data-subcategory-select]", "change", (select) => {
+    if (select.value !== ADD_SUBCATEGORY) return;
+    const category = select.form?.elements.category?.value || "";
+    const added = addCustomSubcategory(category, prompt(`Nova podkategorija za "${category}":`) || "");
+    select.innerHTML = subcategoryOptionsHtml(category, added || select.dataset.previous || "");
   });
   onSubmit("[data-google-sheets-form]", async (formValues, form) => {
     // Without the address fields (user profiles) the check runs with the saved connection.
@@ -341,6 +354,7 @@ function bind() {
     const tx = importDraft.transactions[Number(select.dataset.importCategory)];
     tx.category = select.value;
     tx.categoryGroup = categoryGroupFor(tx.category);
+    tx.subcategory = subcategoryForCategory(tx.description, tx.category, tx.subcategory);
     tx.confidence = "manual";
     tx.ruleSource = "ročno potrjeno";
     tx.manualChanged = true;

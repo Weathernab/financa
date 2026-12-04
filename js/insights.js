@@ -646,7 +646,7 @@ function billExpectsPayer(expense, payer, allocations) {
 
 // Rent, taxes and insurance are one bill per month, not places you choose to visit.
 const MERCHANT_IGNORED_CATEGORIES = new Set(["interni transfer", "za pregled", "investicije", "gotovina", "stanovanje", "davki", "zavarovanja", "plačano za druge"]);
-const DISCRETIONARY_CATEGORIES = new Set(["restavracije/kava", "prosti čas", "naročnine", "oblačila", "potovanja", "spletni nakupi", "kozmetika", "šport", "darila"]);
+const DISCRETIONARY_CATEGORIES = new Set(["restavracije/kava", "prosti čas", "naročnine", "oblačila", "potovanja", "nega", "šport", "darila"]);
 
 function merchantLabel(name) {
   return String(name || "").replace(/^VI[-\s]+/i, "").split(",")[0].replace(/\s+/g, " ").trim() || "neznano";

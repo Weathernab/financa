@@ -112,54 +112,139 @@ function settingsCategoriesView() {
   return `${categoryVisibilityView()}
   <div class="card">
     <div class="card-header">
-      <div><h3>Kategorije stroškov</h3><p>Manj glavnih skupin, podrobnosti ostanejo v kategorijah in podkategorijah.</p></div>
+      <div><h3>Kategorije stroškov</h3><p>Skupine, kategorije in njihove podkategorije. Svojo podkategorijo dodaš v obrazcu stroška (»+ dodaj svojo«).</p></div>
       <span class="pill">${expenseCategoryGroups.length} skupin</span>
     </div>
     <div class="card-body">
       <div class="category-group-grid">${expenseCategoryGroups.map((group) => {
-        const categories = Object.entries(expenseCategoryGroupMap).filter(([, mapped]) => mapped === group).map(([category]) => category);
-        return `<article><strong>${escapeHtml(group)}</strong><span>${categories.map(escapeHtml).join(", ") || "-"}</span></article>`;
+        const categories = expenseCategories.filter((category) => categoryGroupFor(category) === group);
+        return `<article><strong>${escapeHtml(group)}</strong>${categories.map((category) => {
+          const subcategories = subcategoriesFor(category);
+          return `<span><b>${escapeHtml(category)}</b>${subcategories.length ? `: ${subcategories.map(escapeHtml).join(", ")}` : ""}</span>`;
+        }).join("") || "<span>-</span>"}</article>`;
       }).join("")}</div>
     </div>
   </div>
   <div class="card">
     <div class="card-header">
-      <div><h3>Migracija obstoječih zapisov</h3><p>Doda skupino kategorije obstoječim stroškom, transakcijam, budgetom in pravilom. Zneski, datumi, računi in opisi ostanejo nespremenjeni.</p></div>
+      <div><h3>Prenos obstoječih vnosov</h3><p>Vnose prestavi v trenutno strukturo kategorij: opuščene kategorije (gorivo, telefon, kozmetika, spletni nakupi) dobijo novo mesto, podkategorije dobijo enoten zapis, ostanki prejšnje kategorije se odstranijo, prazne pa se dopolnijo po pravilih uvoza. Zneski, datumi, računi in opisi ostanejo nespremenjeni.</p></div>
       <span class="pill">${plan.totalChanges} sprememb</span>
     </div>
     <div class="card-body">
       <div class="category-migration-summary">
         <div><span>Stroški</span><strong>${plan.byCollection.expenses || 0}</strong></div>
         <div><span>Transakcije</span><strong>${plan.byCollection.transactions || 0}</strong></div>
-        <div><span>Budgeti</span><strong>${plan.byCollection.budgets || 0}</strong></div>
         <div><span>Pravila</span><strong>${plan.byCollection.categoryRules || 0}</strong></div>
+        <div><span>Drugo</span><strong>${(plan.byCollection.budgets || 0) + (plan.byCollection.recurringTransactions || 0) + (plan.byCollection.analysisTargets || 0)}</strong></div>
       </div>
       <div class="table-wrap" style="margin-top:14px">${categoryMigrationTable(plan)}</div>
       <div class="actions" style="margin-top:14px">
-        <button class="button" type="button" data-action="apply-category-migration" ${plan.totalChanges ? "" : "disabled"}>Uporabi migracijo</button>
+        <button class="button" type="button" data-action="apply-category-migration" ${plan.totalChanges ? "" : "disabled"}>Uporabi prenos</button>
       </div>
-      <p class="settings-note">Pred uporabo se ustvari lokalna varnostna kopija. Zaključeni meseci se po migraciji preračunajo samo po kategorijski strukturi.</p>
+      <p class="settings-note">Pred uporabo se ustvari lokalna varnostna kopija. Zaključeni meseci se po prenosu preračunajo samo po kategorijah.</p>
     </div>
   </div>`;
 }
 
+const CATEGORY_MIGRATION_COLLECTIONS = ["expenses", "transactions", "budgets", "recurringTransactions", "analysisTargets", "categoryRules"];
+
+// Old spellings and subcategories of earlier rules, and what they are called now.
+const SUBCATEGORY_ALIASES = {
+  "bencinski servis": "gorivo",
+  bencin: "gorivo",
+  parkirnina: "parkiranje",
+  serivs: "servis",
+  stroski: "stroški bloka",
+  software: "programi/AI",
+  storitve: "frizer",
+  pregledi: "optika",
+  "gradbeni material": "material",
+  "zascitna oprema": "orodje",
+  prevoz: "prevoz na potovanju",
+  najem: "najem vozila",
+};
+
+// Subcategory names of the expense structure (also older ones): on a category that does not have them,
+// they are what was left from an earlier category.
+const EXPENSE_SUBCATEGORY_NAMES = new Set([
+  ...Object.values(expenseSubcategories).flat(),
+  ...Object.keys(SUBCATEGORY_ALIASES),
+  "gostinstvo", "zavarovanje", "agencija", "oprema doma",
+].map((name) => normalizeText(name)));
+
+// Where a record goes in the current structure: a retired category moves; on a category with
+// subcategories the subcategory takes its spelling there, else the rules' one for the text, else none;
+// on other categories a subcategory of the expense structure is dropped.
+function migratedCategory(item, collection = "expenses") {
+  let subcategory = String(item.subcategory || "").trim();
+  // Income, money in and income rules keep their category; only expense leftovers are dropped.
+  const moneyIn = (collection === "transactions" && Number(item.amount || 0) >= 0)
+    || (collection === "recurringTransactions" && item.kind === "prihodek")
+    || (collection === "categoryRules" && item.appliesTo === "prihodki");
+  if (moneyIn || !(expenseCategories.includes(item.category) || RETIRED_EXPENSE_CATEGORIES[item.category])) {
+    if (EXPENSE_SUBCATEGORY_NAMES.has(normalizeText(subcategory).trim())) subcategory = "";
+    return { category: item.category, subcategory, categoryGroup: categoryGroupFor(item.category) };
+  }
+  const retired = RETIRED_EXPENSE_CATEGORIES[item.category];
+  let category = retired ? retired.category : item.category;
+  if (retired?.subcategory) subcategory = retired.subcategory;
+  const text = item.originalDescription || item.name || item.description || item.keyword || "";
+  // "drugo" is what is left over: a text the rules know for sure goes to its category (e.g. Parkirnina → avto).
+  const sure = category === "drugo" && matchRule(text, SYSTEM_EXPENSE_RULES);
+  if (sure?.confidence === "high") ({ category, subcategory } = sure);
+  // Earlier rules filed taxis and Bolt under potovanja · prevoz; now they are prevoz (travel buses stay).
+  const local = category === "potovanja" && normalizeText(subcategory) === "prevoz" && matchRule(text, SYSTEM_EXPENSE_RULES);
+  if (local?.category === "prevoz") ({ category, subcategory } = local);
+  if (expenseSubcategories[category]) {
+    const alias = SUBCATEGORY_ALIASES[normalizeText(subcategory).trim()];
+    subcategory = subcategoryInCategory(category, subcategory)
+      || (alias && subcategoryInCategory(category, alias))
+      || subcategoryForCategory(text, category, "");
+  } else if (EXPENSE_SUBCATEGORY_NAMES.has(normalizeText(subcategory).trim())) {
+    subcategory = "";
+  }
+  // Retired online shopping has no category any more: on "drugo" it waits for the user to file it.
+  if (item.category === "spletni nakupi") subcategory = "za pregled";
+  return { category, subcategory, categoryGroup: categoryGroupFor(category) };
+}
+
+// Budgets and analysis targets are one per category: ones that land on the same category are added up.
+const MERGED_PER_CATEGORY = { budgets: "monthlyAmount", analysisTargets: "targetShare" };
+
+function mergeSameCategory(collection, list) {
+  const field = MERGED_PER_CATEGORY[collection];
+  if (!field) return list;
+  const kept = new Map();
+  for (const item of list) {
+    const first = kept.get(item.category);
+    if (first) first[field] = Number(first[field] || 0) + Number(item[field] || 0);
+    else kept.set(item.category, { ...item });
+  }
+  return [...kept.values()];
+}
+
 function categoryMigrationPlan() {
   const rows = [];
-  const collections = ["expenses", "transactions", "budgets", "recurringTransactions", "analysisTargets", "categoryRules"];
   const byCollection = {};
-  for (const collection of collections) {
+  for (const collection of CATEGORY_MIGRATION_COLLECTIONS) {
+    const taken = new Set();
     for (const item of state[collection] || []) {
       if (!item.category) continue;
-      const categoryGroup = categoryGroupFor(item.category);
-      if (item.categoryGroup === categoryGroup) continue;
+      const next = migratedCategory(item, collection);
+      if (MERGED_PER_CATEGORY[collection]) {
+        if (taken.has(next.category)) next.merged = true;
+        taken.add(next.category);
+      }
+      const groupChanges = collection !== "categoryRules" || item.categoryGroup;
+      if (!next.merged && next.category === item.category && next.subcategory === (item.subcategory || "") && (!groupChanges || next.categoryGroup === item.categoryGroup)) continue;
       byCollection[collection] = (byCollection[collection] || 0) + 1;
       rows.push({
         collection,
         id: item.id,
         name: item.name || item.description || item.keyword || item.category,
-        category: item.category,
-        currentGroup: item.categoryGroup || "",
-        nextGroup: categoryGroup,
+        date: item.date || "",
+        from: { category: item.category, subcategory: item.subcategory || "" },
+        next,
       });
     }
   }
@@ -167,11 +252,12 @@ function categoryMigrationPlan() {
 }
 
 function categoryMigrationTable(plan) {
-  if (!plan.rows.length) return `<div class="notice-good">Vsi obstoječi zapisi že imajo pravilno skupino kategorije.</div>`;
-  const previewRows = plan.rows.slice(0, 80);
-  return `<table><thead><tr><th>Tip</th><th>Vnos</th><th>Kategorija</th><th>Trenutna skupina</th><th>Nova skupina</th></tr></thead><tbody>
-    ${previewRows.map((row) => `<tr><td>${escapeHtml(collectionLabel(row.collection))}</td><td>${escapeHtml(row.name || "-")}</td><td>${escapeHtml(row.category)}</td><td>${escapeHtml(row.currentGroup || "-")}</td><td><strong>${escapeHtml(row.nextGroup)}</strong></td></tr>`).join("")}
-  </tbody></table>${plan.rows.length > previewRows.length ? `<p class="settings-note">Prikazanih je prvih ${previewRows.length} od ${plan.rows.length} sprememb.</p>` : ""}`;
+  if (!plan.rows.length) return `<div class="notice-good">Vsi vnosi so že v trenutni strukturi kategorij.</div>`;
+  const label = ({ category, subcategory }) => `${escapeHtml(category)}${subcategory ? ` · <small>${escapeHtml(subcategory)}</small>` : ""}`;
+  const rows = [...plan.rows].sort((a, b) => a.collection.localeCompare(b.collection) || String(b.date).localeCompare(String(a.date)));
+  return `<table><thead><tr><th>Tip</th><th>Vnos</th><th>Prej</th><th>Potem</th></tr></thead><tbody>
+    ${rows.map((row) => `<tr><td>${escapeHtml(collectionLabel(row.collection))}</td><td>${escapeHtml(row.name || "-")}${row.date ? ` <small class="muted">${escapeHtml(row.date)}</small>` : ""}</td><td>${label(row.from)}</td><td><strong>${label(row.next)}</strong>${row.next.merged ? " <small>(prišteto k obstoječemu)</small>" : ""}</td></tr>`).join("")}
+  </tbody></table>`;
 }
 
 function collectionLabel(collection) {
@@ -189,13 +275,24 @@ function collectionLabel(collection) {
 function applyCategoryMigration() {
   const plan = categoryMigrationPlan();
   if (!plan.totalChanges) return;
-  if (!confirm(`Uporabim migracijo kategorij za ${plan.totalChanges} zapisov?`)) return;
-  createBackup("pred migracijo kategorij", state);
-  const collections = ["expenses", "transactions", "budgets", "recurringTransactions", "analysisTargets", "categoryRules"];
-  for (const collection of collections) {
-    state[collection] = (state[collection] || []).map((item) => item.category ? withCategoryGroup(item, { force: true }) : item);
+  if (!confirm(`Prestavim ${plan.totalChanges} vnosov v novo strukturo kategorij?`)) return;
+  createBackup("pred prenosom kategorij", state);
+  const changes = new Map(plan.rows.map((row) => [`${row.collection}:${row.id}`, row.next]));
+  for (const collection of CATEGORY_MIGRATION_COLLECTIONS) {
+    state[collection] = (state[collection] || []).map((item) => {
+      const next = changes.get(`${collection}:${item.id}`);
+      if (!next) return item;
+      const moved = { ...item, category: next.category, subcategory: next.subcategory };
+      return collection === "categoryRules" && !item.categoryGroup ? moved : { ...moved, categoryGroup: next.categoryGroup };
+    });
+    state[collection] = mergeSameCategory(collection, state[collection]);
   }
-  refreshAllClosedMonthCategoryAnalytics("Migracija kategorij");
+  const retired = (category) => RETIRED_EXPENSE_CATEGORIES[category]?.category || category;
+  state.incomes = (state.incomes || []).map((income) => (RETIRED_EXPENSE_CATEGORIES[income.reimbursementCategory]
+    ? { ...income, reimbursementCategory: retired(income.reimbursementCategory) } : income));
+  state.settings.lastExpenseCategory = retired(state.settings.lastExpenseCategory || "") || state.settings.lastExpenseCategory;
+  state.settings.hiddenCategories = [...hiddenCategorySet()].filter((category) => !RETIRED_EXPENSE_CATEGORIES[category]);
+  refreshAllClosedMonthCategoryAnalytics("Prenos kategorij");
   save();
   render();
 }

@@ -30,7 +30,7 @@ function monthLabelIn(month, year) {
 // money really moved); only reporting nets the reimbursement against the expense it covers.
 const REIMBURSEMENT_CATEGORY = "vračilo deljenega stroška";
 const REIMBURSEMENT_IGNORED_EXPENSE_CATEGORIES = new Set(["interni transfer", "za pregled", "investicije"]);
-const SHARED_EXPENSE_CATEGORIES = new Set(["restavracije/kava", "potovanja", "prosti čas", "hrana", "darila", "šport", "gorivo", "plačano za druge"]);
+const SHARED_EXPENSE_CATEGORIES = new Set(["restavracije/kava", "potovanja", "prosti čas", "hrana", "darila", "šport", "avto", "prevoz", "plačano za druge"]);
 
 // Money you paid on someone else's behalf (e.g. #withPAY): it leaves the account but is not your
 // spending. It stays in the ledger and balances, and is left out of every analysis, together with
@@ -499,6 +499,7 @@ function closeModal() {
 
 function upsert(collection, values) {
   const clean = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, numericField(key) ? Number(value || 0) : value]));
+  if (clean.subcategory === ADD_SUBCATEGORY) clean.subcategory = "";
   const editingId = modal?.collection === collection ? modal.item?.id : "";
   if (editingId) clean.id = editingId;
   if (clean.category && !clean.categoryGroup) clean.categoryGroup = categoryGroupFor(clean.category);
@@ -1157,6 +1158,10 @@ function upsertTransaction(clean) {
   if (tx.type === "prihodek") tx.amount = Math.abs(tx.amount);
   const transferCategory = ["interni transfer", "transfer"].includes(normalizeText(tx.category));
   const categoryChanged = Boolean(existing) && "category" in clean && clean.category !== existing.category;
+  // A new category without a chosen subcategory: the old one would describe the old category.
+  if (categoryChanged && !("subcategory" in clean)) {
+    tx.subcategory = subcategoryForCategory(tx.originalDescription || tx.description, tx.category, existing.subcategory);
+  }
   const keptStatus = ["možen dvojnik", "nepopolno"].includes(clean.status ?? existing?.status) && !categoryChanged;
   tx.status = tx.category === "za pregled" || tx.type === "za pregled"
     ? "za pregled"

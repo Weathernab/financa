@@ -20,17 +20,44 @@ const pad = (value) => String(value).padStart(2, "0");
 const iso = (year, month, day) => `${year}-${pad(month)}-${pad(day)}`;
 
 const incomeCategories = ["plača", "regres", "nadure", "študentsko delo", "povračilo stroškov", "vračilo deljenega stroška", "prodaja stvari", "dividende", "obresti", "prihodki", "interni transfer", "za pregled", "drugo"];
-const expenseCategories = ["stanovanje", "hrana", "gorivo", "avto", "zavarovanja", "telefon", "šport", "oblačila", "kozmetika", "študij", "prosti čas", "naročnine", "restavracije/kava", "potovanja", "darila", "zdravje", "orodje/oprema", "davki", "gotovina", "investicije", "spletni nakupi", "bančni stroški", "plačano za druge", "interni transfer", "za pregled", "drugo"];
+const expenseCategories = ["stanovanje", "hrana", "restavracije/kava", "avto", "prevoz", "zavarovanja", "zdravje", "šport", "prosti čas", "naročnine", "potovanja", "darila", "oblačila", "nega", "orodje/oprema", "študij", "davki", "bančni stroški", "investicije", "gotovina", "plačano za druge", "interni transfer", "za pregled", "drugo"];
+// Subcategories offered for each expense category (own ones are added in state.settings.customSubcategories).
+const expenseSubcategories = {
+  stanovanje: ["najemnina", "elektrika", "voda", "stroški bloka", "internet", "oprema doma", "vzdrževanje"],
+  hrana: ["živila", "pekarna"],
+  "restavracije/kava": ["restavracija", "kava/bar", "dostava"],
+  avto: ["gorivo", "parkiranje", "cestnina", "servis", "registracija", "pranje"],
+  prevoz: ["taksi/Bolt", "javni prevoz"],
+  zavarovanja: ["avto", "zdravstveno", "drugo"],
+  zdravje: ["lekarna", "zdravnik", "zobozdravnik", "optika"],
+  šport: ["golf", "tenis", "fitnes", "smučanje", "oprema"],
+  "prosti čas": ["kino", "dogodki", "igre", "zabava"],
+  naročnine: ["streaming", "programi/AI", "telefon", "domena"],
+  potovanja: ["nastanitev", "letalske karte", "najem vozila", "prevoz na potovanju", "hrana na potovanju"],
+  oblačila: ["oblačila", "obutev"],
+  nega: ["drogerija", "frizer"],
+  "orodje/oprema": ["orodje", "material", "elektronika"],
+  študij: ["šolnina in fakulteta", "gradivo in tečaji"],
+  davki: ["dohodnina", "kapitalski dobički", "prispevki", "globe", "upravne takse"],
+  "bančni stroški": ["provizija", "menjava valute", "naročnina"],
+  investicije: ["broker", "crypto", "ETF"],
+};
+// Categories of earlier versions and where their records go (Nastavitve → Kategorije → Prenos).
+const RETIRED_EXPENSE_CATEGORIES = {
+  gorivo: { category: "avto", subcategory: "gorivo" },
+  telefon: { category: "naročnine", subcategory: "telefon" },
+  kozmetika: { category: "nega", subcategory: "" },
+  "spletni nakupi": { category: "drugo", subcategory: "" },
+};
 const expenseCategoryGroups = ["Bivanje", "Hrana", "Transport", "Zdravje in zavarovanja", "Življenjski slog", "Finance in davki", "Nakupi in oprema", "Izobraževanje", "Transferji", "Drugo / za pregled"];
 const expenseCategoryGroupMap = {
   stanovanje: "Bivanje",
   hrana: "Hrana",
   "restavracije/kava": "Hrana",
-  gorivo: "Transport",
   avto: "Transport",
+  prevoz: "Transport",
   zavarovanja: "Zdravje in zavarovanja",
   zdravje: "Zdravje in zavarovanja",
-  telefon: "Življenjski slog",
   šport: "Življenjski slog",
   "prosti čas": "Življenjski slog",
   naročnine: "Življenjski slog",
@@ -40,10 +67,9 @@ const expenseCategoryGroupMap = {
   investicije: "Finance in davki",
   "bančni stroški": "Finance in davki",
   oblačila: "Nakupi in oprema",
-  kozmetika: "Nakupi in oprema",
+  nega: "Nakupi in oprema",
   študij: "Izobraževanje",
   "orodje/oprema": "Nakupi in oprema",
-  "spletni nakupi": "Nakupi in oprema",
   gotovina: "Transferji",
   "interni transfer": "Transferji",
   "plačano za druge": "Transferji",
@@ -79,6 +105,38 @@ function setCategoryHidden(category, hidden) {
   if (hidden) next.add(category);
   else next.delete(category);
   state.settings.hiddenCategories = [...next];
+}
+
+// The user's own subcategories per category ({ category: [names] }; from Google Sheets it can be JSON text).
+function customSubcategories() {
+  let own = state?.settings?.customSubcategories || {};
+  if (typeof own === "string") {
+    try { own = JSON.parse(own); } catch { own = {}; }
+  }
+  return own && typeof own === "object" && !Array.isArray(own) ? own : {};
+}
+
+// Subcategories offered for a category: the fixed ones, then the user's own.
+function subcategoriesFor(category) {
+  const own = customSubcategories()[category];
+  return [...new Set([...(expenseSubcategories[category] || []), ...(Array.isArray(own) ? own : [])])];
+}
+
+function addCustomSubcategory(category, name) {
+  const value = String(name || "").trim();
+  if (!category || !value) return "";
+  const existing = subcategoryInCategory(category, value);
+  if (existing) return existing;
+  const own = customSubcategories();
+  state.settings.customSubcategories = { ...own, [category]: [...(Array.isArray(own[category]) ? own[category] : []), value] };
+  return value;
+}
+
+// The category's own spelling of a subcategory ("Parkiranje" → "parkiranje"), or "" when it has none.
+function subcategoryInCategory(category, subcategory) {
+  const wanted = normalizeText(subcategory).trim();
+  if (!wanted) return "";
+  return subcategoriesFor(category).find((item) => normalizeText(item) === wanted) || "";
 }
 const confidenceLevels = { high: "Visoko zaupanje", medium: "Srednje zaupanje", low: "Nizko zaupanje", manual: "Ročno potrjeno" };
 const accountTypes = ["glavni bančni račun", "Revolut", "gotovina", "varčevalni račun", "IBKR", "crypto", "vozilo", "drugo"];
@@ -127,7 +185,7 @@ const fields = {
     ["amount", "number", "Znesek"],
     ["category", "select", "Kategorija", expenseCategories],
     ["categoryGroup", "select", "Skupina", expenseCategoryGroups],
-    ["subcategory", "text", "Podkategorija"],
+    ["subcategory", "subcategory-select", "Podkategorija"],
     ["account", "account-select", "Račun"],
     ["kind", "select", "Vrsta", ["fiksen", "variabilen", "enkratni večji"]],
     ["linkedLiabilityId", "liability-id-select", "Poveži z obveznostjo (zmanjša dolg)"],
@@ -140,7 +198,7 @@ const fields = {
     ["currency", "text", "Valuta"],
     ["category", "select", "Kategorija", importCategories],
     ["categoryGroup", "select", "Skupina", expenseCategoryGroups],
-    ["subcategory", "text", "Podkategorija"],
+    ["subcategory", "subcategory-select", "Podkategorija"],
     ["account", "account-select", "Račun"],
     ["type", "select", "Tip", ["prihodek", "strošek", "interni transfer", "za pregled"]],
     ["status", "select", "Status", ["pripravljeno", "za pregled", "interni transfer", "možen dvojnik", "nepopolno"]],
@@ -214,7 +272,7 @@ const fields = {
   categoryRules: [
     ["keyword", "text", "Ključna beseda"],
     ["category", "select", "Kategorija", importCategories],
-    ["subcategory", "text", "Podkategorija"],
+    ["subcategory", "subcategory-select", "Podkategorija"],
     ["appliesTo", "select", "Velja za", ["stroški", "prihodki", "oboje"]],
     ["createdAt", "date", "Datum nastanka"],
   ],
@@ -252,7 +310,7 @@ const seedData = {
     { id: crypto.randomUUID(), date: iso(currentYear, currentMonth, 5), name: "Plača", amount: 2100, category: "plača", source: "Zaposlitev", note: "Začetni seed podatek" },
   ],
   expenses: [
-    { id: crypto.randomUUID(), date: iso(currentYear, currentMonth, 8), name: "Gorivo", amount: 120, category: "gorivo", subcategory: "avto", account: "Glavni bančni račun", kind: "variabilen", note: "" },
+    { id: crypto.randomUUID(), date: iso(currentYear, currentMonth, 8), name: "Gorivo", amount: 120, category: "avto", subcategory: "gorivo", account: "Glavni bančni račun", kind: "variabilen", note: "" },
     { id: crypto.randomUUID(), date: iso(currentYear, currentMonth, 12), name: "Zavarovanje avta", amount: 73.5, category: "zavarovanja", subcategory: "avto", account: "Glavni bančni račun", kind: "fiksen", note: "" },
   ],
   transactions: [],

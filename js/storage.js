@@ -417,6 +417,7 @@ function canonicalDebtKey(item) {
 }
 
 function categoryGroupFor(category) {
+  if (RETIRED_EXPENSE_CATEGORIES[category]) return categoryGroupFor(RETIRED_EXPENSE_CATEGORIES[category].category);
   const normalized = normalizeText(category);
   const entry = Object.entries(expenseCategoryGroupMap).find(([key]) => normalizeText(key) === normalized);
   return entry?.[1] || "Drugo / za pregled";

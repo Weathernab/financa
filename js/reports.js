@@ -741,7 +741,7 @@ function allocationGuidanceHtml() {
   const monthlyIncome = average(data.map((item) => item.incomeTotal));
   const monthlyExpenses = average(months.slice(-3).map(([month, year]) => analyticsRecurringExpenseTotal(month, year)));
   if (!monthlyIncome && !monthlyExpenses) return `<div class="empty">Za priporočilo ni dovolj podatkov.</div>`;
-  const discretionary = new Set(["restavracije/kava", "prosti čas", "naročnine", "oblačila", "potovanja", "spletni nakupi"]);
+  const discretionary = new Set(["restavracije/kava", "prosti čas", "naročnine", "oblačila", "potovanja"]);
   const discretionaryMonthly = average(months.slice(-3).map(([month, year]) =>
     analyticsRecurringExpenseEntries(month, year).reduce((total, [category, value]) => total + (discretionary.has(category) ? Number(value || 0) : 0), 0)
   ));
@@ -789,7 +789,6 @@ function shareSuggestions(sampleMonths, monthlyExpense, onlyTargets = false) {
     ["prosti čas", 0.08],
     ["naročnine", 0.04],
     ["oblačila", 0.05],
-    ["spletni nakupi", 0.06],
     ["potovanja", 0.15],
   ]);
   for (const target of state.analysisTargets || []) {
