@@ -30,7 +30,7 @@ const expenseSubcategories = {
   prevoz: ["taksi/Bolt", "javni prevoz"],
   zavarovanja: ["avto", "zdravstveno", "drugo"],
   zdravje: ["lekarna", "zdravnik", "zobozdravnik", "optika"],
-  šport: ["golf", "tenis", "fitnes", "smučanje", "oprema"],
+  šport: ["golf", "tenis", "odbojka", "fitnes", "smučanje", "oprema"],
   "prosti čas": ["kino", "dogodki", "igre", "zabava"],
   naročnine: ["streaming", "programi/AI", "telefon", "domena"],
   potovanja: ["nastanitev", "letalske karte", "najem vozila", "prevoz na potovanju", "hrana na potovanju"],

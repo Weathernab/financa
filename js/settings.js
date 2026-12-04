@@ -164,6 +164,9 @@ const SUBCATEGORY_ALIASES = {
   najem: "najem vozila",
 };
 
+// Expenses that were filed under an income category, and where they go now (paid volleyball).
+const EXPENSE_FOR_INCOME_CATEGORY = { "povračilo stroškov": { category: "šport", subcategory: "odbojka" } };
+
 // Subcategory names of the expense structure (also older ones): on a category that does not have them,
 // they are what was left from an earlier category.
 const EXPENSE_SUBCATEGORY_NAMES = new Set([
@@ -181,6 +184,16 @@ function migratedCategory(item, collection = "expenses") {
   const moneyIn = (collection === "transactions" && Number(item.amount || 0) >= 0)
     || (collection === "recurringTransactions" && item.kind === "prihodek")
     || (collection === "categoryRules" && item.appliesTo === "prihodki");
+  const text = item.originalDescription || item.name || item.description || item.keyword || "";
+  // Money out under an income category: the shop the rules know for sure, else its listed place.
+  // A rule moves only when it is for expenses alone: one for both directions also files paybacks.
+  const expensesOnly = collection !== "categoryRules" || item.appliesTo === "stroški";
+  const expenseSide = !moneyIn && expensesOnly && EXPENSE_FOR_INCOME_CATEGORY[item.category];
+  if (expenseSide) {
+    const sure = matchRule(text, SYSTEM_EXPENSE_RULES);
+    const next = sure?.confidence === "high" ? sure : expenseSide;
+    return { category: next.category, subcategory: next.subcategory, categoryGroup: categoryGroupFor(next.category) };
+  }
   if (moneyIn || !(expenseCategories.includes(item.category) || RETIRED_EXPENSE_CATEGORIES[item.category])) {
     if (EXPENSE_SUBCATEGORY_NAMES.has(normalizeText(subcategory).trim())) subcategory = "";
     return { category: item.category, subcategory, categoryGroup: categoryGroupFor(item.category) };
@@ -188,7 +201,6 @@ function migratedCategory(item, collection = "expenses") {
   const retired = RETIRED_EXPENSE_CATEGORIES[item.category];
   let category = retired ? retired.category : item.category;
   if (retired?.subcategory) subcategory = retired.subcategory;
-  const text = item.originalDescription || item.name || item.description || item.keyword || "";
   // "drugo" is what is left over: a text the rules know for sure goes to its category (e.g. Parkirnina → avto).
   const sure = category === "drugo" && matchRule(text, SYSTEM_EXPENSE_RULES);
   if (sure?.confidence === "high") ({ category, subcategory } = sure);
